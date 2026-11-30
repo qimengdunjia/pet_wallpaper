@@ -245,6 +245,7 @@ export function fetchDebugPresetPrompt(
     accessory?: DecorationAccessory;
     include_decoration_constraint?: boolean;
     model_name?: string;
+    last_frame_mode?: "same" | "custom" | "none";
   },
 ): Promise<PresetPromptResponse> {
   return requestJson<PresetPromptResponse>("/api/debug/preset-prompt", {

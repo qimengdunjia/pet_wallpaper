@@ -54,6 +54,8 @@ from .providers import (
     build_kling_image_payload,
     format_kling_image_prompt,
     format_kling_video_prompt,
+    normalize_kling_image_refs,
+    normalize_kling_video_prompt,
     parse_kling4_task_outputs,
 )
 
@@ -268,6 +270,7 @@ class PresetPromptRequest(BaseModel):
     accessory: Literal["none", "bow-tie", "bandana", "glasses", "santa-hat"] = "none"
     include_decoration_constraint: bool = True
     model_name: str | None = None
+    last_frame_mode: Literal["same", "custom", "none"] = "same"
 
 
 def build_preset_prompt(
@@ -316,6 +319,12 @@ def build_preset_prompt(
     prompt_key = slot_map.get(req.preset, "idle")
     base = species_prompts[prompt_key]
     prompt = styled_video_prompt(base) if req.include_decoration_constraint else base
+    if req.provider == "kling":
+        prompt = normalize_kling_video_prompt(
+            prompt,
+            model=req.model_name or "kling-3.0",
+            last_frame_mode=req.last_frame_mode,
+        )
     recommended = (
         {"output_width": current_settings["video_width"], "output_height": current_settings["video_height"]}
         if req.provider == "comfyui"
@@ -392,11 +401,17 @@ def build_debug_meta(settings: Settings, current_generation_settings: dict) -> d
             "api_key_configured": bool(settings.kling_api_key),
             "base_url": settings.kling_base_url,
             "image_defaults": KlingImageParams(
-                prompt=current_generation_settings["prompts"]["cat"]["image"],
+                prompt=normalize_kling_image_refs(
+                    current_generation_settings["prompts"]["cat"]["image"],
+                    model_name=settings.kling_image_model,
+                ),
                 model_name=settings.kling_image_model,
             ).model_dump(exclude={"extra_payload"}),
             "video_defaults": KlingVideoParams(
-                prompt=current_generation_settings["prompts"]["cat"]["idle"],
+                prompt=normalize_kling_video_prompt(
+                    current_generation_settings["prompts"]["cat"]["idle"],
+                    model=settings.kling_video_model,
+                ),
                 model=settings.kling_video_model,
                 resolution=settings.kling_video_resolution,
                 duration=settings.kling_video_duration,
@@ -1122,7 +1137,11 @@ class DebugRunner:
         # Kling 视频生成
         params_v = KlingVideoParams.model_validate(run["params"])
         final_prompt = (
-            format_kling_video_prompt(params_v.prompt, model=params_v.model)
+            format_kling_video_prompt(
+                params_v.prompt,
+                model=params_v.model,
+                last_frame_mode=params_v.last_frame_mode,
+            )
             if params_v.auto_format_prompt
             else params_v.prompt.strip()
         )

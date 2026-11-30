@@ -129,10 +129,42 @@ def test_prompt_formatting_normalizes_references_and_enforces_final_length():
     assert format_kling_image_prompt(
         "  对比 <Picture 1> 和 <<<image_2>>>。  ", has_accessory=True, model_name="kling-4.0",
     ) == "对比 @image_1 和 @image_2。"
+    assert format_kling_image_prompt(
+        "  对比 @image_1 和 @image_2。  ", has_accessory=True, model_name="kling-v3-omni",
+    ) == "对比 <<<image_1>>> 和 <<<image_2>>>。"
+    assert format_kling_image_prompt("@image_1为宠物参考图。", model_name="kling-v3-omni") == (
+        "<<<image_1>>>为宠物参考图。"
+    )
     assert format_kling_image_prompt("保持居中。", has_accessory=True, model_name="kling-4.0") == (
         "@image_1 为宠物参考图，@image_2 为装饰物参考图。保持居中。"
     )
     assert len(format_kling_image_prompt("猫" * 3000, model_name="kling-4.0")) > 3000
+
+    # 视频提示词占位符按模型与尾帧模式转换
+    comfy_video_text = (
+        "完全以 <Picture 1> 作为唯一视觉锚点（视频首帧 Picture 1 与尾帧 Picture 2 均为同一张 <Picture 1>），"
+        "回到 <Picture 1>（首帧 Picture 1 与尾帧 Picture 2）的姿态。无背景音乐。"
+    )
+    assert format_kling_video_prompt(comfy_video_text, model="kling-4.0", last_frame_mode="same") == (
+        "完全以 @start 作为唯一视觉锚点（视频首帧 @start 与尾帧 @end 均为同一张 @start），"
+        "回到 @start（首帧 @start 与尾帧 @end）的姿态。无背景音乐。"
+    )
+    assert format_kling_video_prompt(comfy_video_text, model="kling-3.0", last_frame_mode="same") == (
+        "完全以 首帧参考图 作为唯一视觉锚点（视频首帧与尾帧均为同一张 首帧参考图），"
+        "回到 首帧参考图（首帧与尾帧）的姿态。无背景音乐。"
+    )
+    assert format_kling_video_prompt(
+        "从 <Picture 1> 过渡到 <Picture 2>。", model="kling-4.0", last_frame_mode="none",
+    ) == "从 @start 过渡到 末尾画面。\n无字幕、无背景音乐、无对话。"
+    assert format_kling_video_prompt("歪头卖萌", model="kling-4.0", last_frame_mode="custom") == (
+        "@start为首帧，@end为尾帧。\n歪头卖萌\n无字幕、无背景音乐、无对话。"
+    )
+    assert format_kling_video_prompt("歪头卖萌", model="kling-4.0", last_frame_mode="none") == (
+        "@start为首帧。\n歪头卖萌\n无字幕、无背景音乐、无对话。"
+    )
+    assert format_kling_video_prompt(
+        "@start为首帧，@end为尾帧。从 @start 到 @end。保持静音。", model="kling-3.0", last_frame_mode="same",
+    ) == "首帧参考图为首帧，尾帧参考图为尾帧。从 首帧参考图 到 尾帧参考图。保持静音。"
 
 
 @pytest.mark.parametrize("asset, size", [

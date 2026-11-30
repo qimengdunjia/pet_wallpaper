@@ -61,6 +61,17 @@ const presetAccessory = ref<DecorationAccessory>("none");
 const includeDecorationConstraint = ref(true);
 const activePresetLabel = ref("");
 const applyingPreset = ref(false);
+const lastAppliedPreset = ref<{
+  provider: DebugProvider;
+  media_type: DebugMediaType;
+  preset: DebugPreset;
+  species: Species;
+  background: DecorationBackground;
+  accessory: DecorationAccessory;
+  include_decoration_constraint: boolean;
+  prompt: string;
+} | null>(null);
+let presetSyncSeq = 0;
 
 const comfyImage = reactive<ComfyUIImageParams>({
   base_url: "http://127.0.0.1:18188",
@@ -424,41 +435,61 @@ async function probeComfy(silent = false) {
   }
 }
 
+function setPromptForTarget(targetProvider: DebugProvider, targetMedia: DebugMediaType, prompt: string) {
+  if (targetProvider === "comfyui") {
+    if (targetMedia === "image") comfyImage.prompt = prompt;
+    else comfyVideo.prompt = prompt;
+  } else if (targetMedia === "image") {
+    klingImage.prompt = prompt;
+  } else {
+    klingVideo.prompt = prompt;
+  }
+}
+
 async function applyPreset() {
   if (!systemState.settingsToken || applyingPreset.value) return;
   applyingPreset.value = true;
+  const seq = ++presetSyncSeq;
+  const baseRequest = {
+    provider: provider.value,
+    media_type: mediaType.value,
+    preset: (mediaType.value === "image" ? imagePresetKind.value : videoPresetKind.value) as DebugPreset,
+    species: presetSpecies.value,
+    background: presetBackground.value,
+    accessory: presetAccessory.value,
+    include_decoration_constraint: includeDecorationConstraint.value,
+  };
   try {
-    const preset: DebugPreset = mediaType.value === "image" ? imagePresetKind.value : videoPresetKind.value;
     const res = await fetchDebugPresetPrompt(systemState.settingsToken, {
-      provider: provider.value,
-      media_type: mediaType.value,
-      preset,
-      species: presetSpecies.value,
-      background: presetBackground.value,
-      accessory: presetAccessory.value,
-      include_decoration_constraint: includeDecorationConstraint.value,
+      ...baseRequest,
       model_name:
-        provider.value === "kling"
-          ? mediaType.value === "image"
+        baseRequest.provider === "kling"
+          ? baseRequest.media_type === "image"
             ? klingImage.model_name
             : klingVideo.model
           : undefined,
+      last_frame_mode:
+        baseRequest.provider === "kling" && baseRequest.media_type === "video"
+          ? klingVideo.last_frame_mode
+          : undefined,
     });
-    activePrompt.value = res.prompt;
+    if (seq !== presetSyncSeq) return;
+    setPromptForTarget(baseRequest.provider, baseRequest.media_type, res.prompt);
     activePresetLabel.value = res.preset_label;
+    lastAppliedPreset.value = { ...baseRequest, prompt: res.prompt };
 
     const rec = res.recommended_params || {};
-    if (provider.value === "comfyui" && mediaType.value === "image") {
+    if (baseRequest.provider === "comfyui" && baseRequest.media_type === "image") {
       if (typeof rec.width === "number") comfyImage.width = rec.width;
       if (typeof rec.height === "number") comfyImage.height = rec.height;
-    } else if (provider.value === "comfyui" && mediaType.value === "video") {
+    } else if (baseRequest.provider === "comfyui" && baseRequest.media_type === "video") {
       if (typeof rec.output_width === "number") comfyVideo.output_width = rec.output_width;
       if (typeof rec.output_height === "number") comfyVideo.output_height = rec.output_height;
-    } else if (provider.value === "kling" && mediaType.value === "image") {
+    } else if (baseRequest.provider === "kling" && baseRequest.media_type === "image") {
       if (typeof rec.aspect_ratio === "string") klingImage.aspect_ratio = rec.aspect_ratio;
     }
 
-    if (mediaType.value === "image") {
+    if (baseRequest.media_type === "image") {
       if (res.secondary_source && meta.value) {
         const acc = meta.value.accessories.find((a) => a.source === res.secondary_source);
         setSelectionSource(
@@ -792,6 +823,46 @@ function stopPolling() {
     pollTimer = null;
   }
 }
+
+async function syncKlingPresetPromptOnModelChange() {
+  if (!systemState.settingsToken || applyingPreset.value || provider.value !== "kling") return;
+  const last = lastAppliedPreset.value;
+  if (!last || last.provider !== "kling" || last.media_type !== mediaType.value) return;
+  if (activePrompt.value !== last.prompt) return;
+
+  const seq = ++presetSyncSeq;
+  const targetMedia = mediaType.value;
+  const targetPromptBefore = last.prompt;
+  const baseRequest = {
+    provider: last.provider,
+    media_type: last.media_type,
+    preset: last.preset,
+    species: last.species,
+    background: last.background,
+    accessory: last.accessory,
+    include_decoration_constraint: last.include_decoration_constraint,
+  };
+  try {
+    const res = await fetchDebugPresetPrompt(systemState.settingsToken, {
+      ...baseRequest,
+      model_name: targetMedia === "image" ? klingImage.model_name : klingVideo.model,
+      last_frame_mode: targetMedia === "video" ? klingVideo.last_frame_mode : undefined,
+    });
+    if (seq !== presetSyncSeq || provider.value !== "kling" || mediaType.value !== targetMedia) return;
+    if (activePrompt.value !== targetPromptBefore) return;
+    setPromptForTarget("kling", targetMedia, res.prompt);
+    lastAppliedPreset.value = { ...baseRequest, prompt: res.prompt };
+  } catch (err) {
+    handleAuthExpired(err);
+  }
+}
+
+watch(
+  () => [klingImage.model_name, klingVideo.model, klingVideo.last_frame_mode],
+  () => {
+    void syncKlingPresetPromptOnModelChange();
+  },
+);
 
 watch(
   () => [comfyImage.base_url, comfyVideo.base_url],
@@ -1205,12 +1276,17 @@ onBeforeUnmount(() => {
                   自动格式化（转换 <code>&lt;Picture 1/2&gt;</code> / <code>&lt;&lt;&lt;image_1/2&gt;&gt;&gt;</code> → <code>@image_1/@image_2</code> 并补前缀）
                 </span>
                 <span v-else>
-                  自动格式化（转换 <code>&lt;Picture 1/2&gt;</code> → <code>&lt;&lt;&lt;image_1/2&gt;&gt;&gt;</code> 并补前缀）
+                  自动格式化（转换 <code>&lt;Picture 1/2&gt;</code> / <code>@image_1/2</code> → <code>&lt;&lt;&lt;image_1/2&gt;&gt;&gt;</code> 并补前缀）
                 </span>
               </label>
               <label v-else class="check-row">
                 <input v-model="klingVideo.auto_format_prompt" type="checkbox" />
-                <span>自动格式化（补充静音约束，kling-4.0 自动补 <code>@start/@end</code> 首尾帧声明）</span>
+                <span v-if="klingVideo.model === 'kling-4.0'">
+                  自动格式化（转换 <code>&lt;Picture 1/2&gt;</code> → <code>@start/@end</code>，按尾帧模式补首尾帧声明与静音约束）
+                </span>
+                <span v-else>
+                  自动格式化（转换 <code>&lt;Picture 1/2&gt;</code> / <code>@start/@end</code> 为首尾帧自然语言描述，并补充静音约束）
+                </span>
               </label>
             </div>
           </section>

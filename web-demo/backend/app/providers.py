@@ -67,6 +67,21 @@ KLING_IMAGE_4_REFS = ("@image_1", "@image_2")
 KLING_PROMPT_MAX_CHARS = 2500
 KLING_4_IMAGE_PROMPT_MAX_CHARS = 6000
 
+_PICTURE_1_RE = re.compile(r"<\s*Picture\s*1\s*>|(?<![A-Za-z0-9_])Picture\s*1(?![A-Za-z0-9_])")
+_PICTURE_2_RE = re.compile(r"<\s*Picture\s*2\s*>|(?<![A-Za-z0-9_])Picture\s*2(?![A-Za-z0-9_])")
+_IMAGE_PICTURE_1_RE = re.compile(r"<\s*Picture\s*1\s*>")
+_IMAGE_PICTURE_2_RE = re.compile(r"<\s*Picture\s*2\s*>")
+_AT_IMAGE_1_RE = re.compile(r"@image_1(?![A-Za-z0-9_])")
+_AT_IMAGE_2_RE = re.compile(r"@image_2(?![A-Za-z0-9_])")
+_FIRST_FRAME_REF_RE = re.compile(
+    r"首帧[ \t]*(?:<\s*Picture\s*1\s*>|(?<![A-Za-z0-9_])Picture\s*1(?![A-Za-z0-9_])|@start(?![A-Za-z0-9_]))[ \t]*(?![A-Za-z0-9_])"
+)
+_LAST_FRAME_REF_RE = re.compile(
+    r"尾帧[ \t]*(?:<\s*Picture\s*2\s*>|(?<![A-Za-z0-9_])Picture\s*2(?![A-Za-z0-9_])|@end(?![A-Za-z0-9_]))[ \t]*(?![A-Za-z0-9_])"
+)
+_AT_START_RE = re.compile(r"@start(?![A-Za-z0-9_])")
+_AT_END_RE = re.compile(r"@end(?![A-Za-z0-9_])")
+
 
 class ProviderError(Exception):
     """表示生成过程中可呈现给用户的错误信息。"""
@@ -76,15 +91,27 @@ class ProviderError(Exception):
         self.resumable = resumable
 
 
+def normalize_kling_image_refs(prompt: str, *, model_name: str = "kling-v3-omni") -> str:
+    """将图片提示词中的参考图占位符统一转换为目标可灵生图模型对应的引用格式。"""
+    is_v4 = model_name == "kling-4.0"
+    pet_ref, acc_ref = KLING_IMAGE_4_REFS if is_v4 else KLING_IMAGE_REFS
+    prompt = _IMAGE_PICTURE_1_RE.sub(pet_ref, prompt)
+    prompt = _IMAGE_PICTURE_2_RE.sub(acc_ref, prompt)
+    if is_v4:
+        prompt = prompt.replace(KLING_IMAGE_REFS[0], pet_ref).replace(KLING_IMAGE_REFS[1], acc_ref)
+    else:
+        prompt = _AT_IMAGE_1_RE.sub(pet_ref, prompt)
+        prompt = _AT_IMAGE_2_RE.sub(acc_ref, prompt)
+    return prompt
+
+
 def format_kling_image_prompt(
     prompt: str, *, has_accessory: bool = False, model_name: str = "kling-v3-omni",
 ) -> str:
     """返回可灵图片提示词。prompt 为原文，has_accessory 表示是否提供第二张配饰参考图。"""
     is_v4 = model_name == "kling-4.0"
     pet_ref, acc_ref = KLING_IMAGE_4_REFS if is_v4 else KLING_IMAGE_REFS
-    prompt = prompt.strip().replace("<Picture 1>", pet_ref).replace("<Picture 2>", acc_ref)
-    if is_v4:
-        prompt = prompt.replace(KLING_IMAGE_REFS[0], pet_ref).replace(KLING_IMAGE_REFS[1], acc_ref)
+    prompt = normalize_kling_image_refs(prompt.strip(), model_name=model_name)
     if pet_ref not in prompt:
         prefix = f"{pet_ref} 为宠物参考图，{acc_ref} 为装饰物参考图。" if has_accessory else f"{pet_ref} 为宠物参考图。"
         prompt = prefix + prompt
@@ -176,12 +203,56 @@ def parse_kling4_task_outputs(
     return state, urls, msg
 
 
-def format_kling_video_prompt(prompt: str, *, model: str = "kling-3.0") -> str:
-    """保留 prompt 中的动作原文，按 model 补充静音约束及首尾帧引用，返回图生视频提示词。"""
+def normalize_kling_video_prompt(
+    prompt: str,
+    *,
+    model: str = "kling-3.0",
+    last_frame_mode: Literal["same", "custom", "none"] = "same",
+) -> str:
+    """将视频提示词中的参考帧占位符转换为目标可灵视频模型对应的写法。"""
+    if model == "kling-4.0":
+        if last_frame_mode == "none":
+            prompt = _LAST_FRAME_REF_RE.sub("末尾画面", prompt)
+            prompt = _PICTURE_1_RE.sub("@start", prompt)
+            prompt = _PICTURE_2_RE.sub("末尾画面", prompt)
+            prompt = _AT_END_RE.sub("末尾画面", prompt)
+            return prompt
+        prompt = _PICTURE_1_RE.sub("@start", prompt)
+        prompt = _PICTURE_2_RE.sub("@end", prompt)
+        return prompt
+
+    end_phrase = "末尾画面" if last_frame_mode == "none" else "尾帧"
+    end_ref = "末尾画面" if last_frame_mode == "none" else "尾帧参考图"
+    prompt = _FIRST_FRAME_REF_RE.sub("首帧", prompt)
+    prompt = _LAST_FRAME_REF_RE.sub(end_phrase, prompt)
+    prompt = _PICTURE_1_RE.sub("首帧参考图", prompt)
+    prompt = _PICTURE_2_RE.sub(end_ref, prompt)
+    prompt = _AT_START_RE.sub("首帧参考图", prompt)
+    prompt = _AT_END_RE.sub(end_ref, prompt)
+    return prompt
+
+
+def format_kling_video_prompt(
+    prompt: str,
+    *,
+    model: str = "kling-3.0",
+    last_frame_mode: Literal["same", "custom", "none"] = "same",
+) -> str:
+    """保留 prompt 中的动作原文，按 model 与尾帧模式规范引用并补充静音约束，返回图生视频提示词。"""
+    prompt = normalize_kling_video_prompt(prompt.strip(), model=model, last_frame_mode=last_frame_mode)
     if not any(keyword in prompt for keyword in ("背景音乐", "对话", "静音")):
         prompt += "\n无字幕、无背景音乐、无对话。"
-    if model == "kling-4.0" and not any(ref in prompt for ref in ("@start", "@end")):
-        prompt = "@start为首帧，@end为尾帧，两者为同一张待机图。\n" + prompt
+    if model == "kling-4.0":
+        if last_frame_mode == "none":
+            if "@start" not in prompt:
+                prompt = "@start为首帧。\n" + prompt
+        elif not any(ref in prompt for ref in ("@start", "@end")):
+            header = (
+                "@start为首帧，@end为尾帧，两者为同一张待机图。\n"
+                if last_frame_mode == "same"
+                else "@start为首帧，@end为尾帧。\n"
+            )
+            prompt = header + prompt
     if len(prompt) > KLING_PROMPT_MAX_CHARS:
         raise ProviderError(f"可灵视频提示词（含首尾帧和声音要求）不能超过 {KLING_PROMPT_MAX_CHARS} 字符")
     return prompt

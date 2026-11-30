@@ -296,6 +296,59 @@ describe("DebugStudioView", () => {
     expect(submittedForms[2].params.model_name).toBe("kling-4.0");
     expect(submittedForms[2].params.n).toBe(2);
 
+    // 5. 切到可灵视频后套用预设，再切换 kling-3.0 与 kling-4.0 及尾帧模式，验证未编辑预设自动同步
+    await wrapper.find('[data-testid="debug-media-video"]').trigger("click");
+    await wrapper.find('[data-testid="kling-vid-model"]').setValue("kling-3.0");
+    expect(wrapper.text()).toContain("首尾帧自然语言描述");
+
+    fetchMock.mockImplementationOnce(async () =>
+      new Response(
+        JSON.stringify({
+          prompt: "以 首帧参考图 生成动作",
+          recommended_params: {},
+          secondary_source: null,
+          preset_label: "待机动画 · 猫咪",
+        }),
+        { status: 200 },
+      ),
+    );
+    await wrapper.find('[data-testid="apply-preset-btn"]').trigger("click");
+    await flushPromises();
+    expect((wrapper.find('[data-testid="debug-prompt-textarea"]').element as HTMLTextAreaElement).value).toBe(
+      "以 首帧参考图 生成动作",
+    );
+
+    fetchMock.mockImplementationOnce(async (_input, init) => {
+      const body = JSON.parse(String(init?.body || "{}"));
+      expect(body.model_name).toBe("kling-4.0");
+      expect(body.last_frame_mode).toBe("same");
+      return new Response(
+        JSON.stringify({
+          prompt: "以 @start 到 @end 生成动作",
+          recommended_params: {},
+          secondary_source: null,
+          preset_label: "待机动画 · 猫咪",
+        }),
+        { status: 200 },
+      );
+    });
+    await wrapper.find('[data-testid="kling-vid-model"]').setValue("kling-4.0");
+    await flushPromises();
+    expect(wrapper.text()).toContain("@start/@end");
+    expect((wrapper.find('[data-testid="debug-prompt-textarea"]').element as HTMLTextAreaElement).value).toBe(
+      "以 @start 到 @end 生成动作",
+    );
+
+    // 手动修改提示词后切换尾帧模式，不应覆盖用户输入
+    const callsBeforeManualEdit = fetchMock.mock.calls.length;
+    await wrapper.find('[data-testid="debug-prompt-textarea"]').setValue("用户自定义动作提示词");
+    await wrapper.find('[data-testid="kling-last-frame-mode"]').setValue("none");
+    await flushPromises();
+    expect(fetchMock.mock.calls.length).toBe(callsBeforeManualEdit);
+    expect((wrapper.find('[data-testid="debug-prompt-textarea"]').element as HTMLTextAreaElement).value).toBe(
+      "用户自定义动作提示词",
+    );
+
     wrapper.unmount();
   });
 });
