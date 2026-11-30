@@ -52,47 +52,53 @@ class Decoration(BaseModel):
     accessory: Accessory = "none"
 
 
-def portrait_prompt(base_prompt: str = "", species: str | None = None) -> str:
-    """构造 1:1 正面照生成提示词，严格还原宠物外观，仅露出头部与上半身，适配装扮页方形预览框。"""
+def portrait_prompt(
+    base_prompt: str = "", species: str | None = None, *, image_ref: str = "<Picture 1>",
+) -> str:
+    """返回 1:1 正面照提示词。species 缺省时从 base_prompt 推断物种，image_ref 指定原照占位符。"""
     if species == "dog" or (not species and "狗狗" in base_prompt):
         pet = "狗狗"
         expression = (
-            "保持 <Picture 1> 原有的面部结构、嘴部形态与自然放松的神态；"
-            "双眼自然睁开，完全沿用 <Picture 1> 的眼睛造型、大小、配色与表现方式。"
+            f"保持 {image_ref} 原有的面部结构、嘴部形态与自然放松的神态；"
+            f"双眼自然睁开，完全沿用 {image_ref} 的眼睛造型、大小、配色与表现方式。"
         )
     elif species == "cat" or (not species and "猫咪" in base_prompt):
         pet = "猫咪"
         expression = (
-            "嘴巴自然闭合，保持 <Picture 1> 原有的面部结构与自然放松的神态；"
-            "双眼自然睁开，完全沿用 <Picture 1> 的眼睛造型、大小、配色与表现方式。"
+            f"嘴巴自然闭合，保持 {image_ref} 原有的面部结构与自然放松的神态；"
+            f"双眼自然睁开，完全沿用 {image_ref} 的眼睛造型、大小、配色与表现方式。"
         )
     else:
         pet = "宠物"
         expression = (
-            "保持 <Picture 1> 原有的面部结构、嘴部形态与自然放松的神态；"
-            "双眼自然睁开，完全沿用 <Picture 1> 的眼睛造型、大小、配色与表现方式。"
+            f"保持 {image_ref} 原有的面部结构、嘴部形态与自然放松的神态；"
+            f"双眼自然睁开，完全沿用 {image_ref} 的眼睛造型、大小、配色与表现方式。"
         )
     bg = f"{BACKGROUNDS['blue']}（{BACKGROUND_NAMES['blue']}）"
     return (
-        f"<Picture 1> 为宠物参考图。保持与 <Picture 1> 完全一致的视觉风格、图像媒介、表面质感、抽象程度、边缘轮廓特征与色彩体系，"
-        f"将 <Picture 1> 中的{pet}作为唯一主体放入 1:1 正方形的新场景中。\n\n"
-        f"主体严格还原：{pet}的外观必须与 <Picture 1> 一模一样，完全保留 <Picture 1> 中{pet}的轮廓造型、头脸比例、五官样式、"
+        f"{image_ref} 为宠物参考图。保持与 {image_ref} 完全一致的视觉风格、图像媒介、表面质感、抽象程度、边缘轮廓特征与色彩体系，"
+        f"将 {image_ref} 中的{pet}作为唯一主体放入 1:1 正方形的新场景中。\n\n"
+        f"主体严格还原：{pet}的外观必须与 {image_ref} 一模一样，完全保留 {image_ref} 中{pet}的轮廓造型、头脸比例、五官样式、"
         f"眼睛形态大小与配色、配色分布、花纹图案、耳朵形状以及原本的表面质感与细节精细度，"
-        f"不做任何风格改动，不擅自添加 <Picture 1> 中不存在的纹理、花纹或额外特征。\n\n"
+        f"不做任何风格改动，不擅自添加 {image_ref} 中不存在的纹理、花纹或额外特征。\n\n"
         f"构图与姿态：{pet}位于画面水平正中央，只露出头部、颈部和上半身胸部，下半身自然延伸至画面底边之外，不露出前爪与下半身。"
         f"头顶上方与耳朵两侧留出适度均匀的纯色背景空间，不贴边、不裁切耳朵。"
         f"{pet}正视镜头，头部端正，不歪头、不侧身；鼻尖、双眼中心与画面竖直中轴线对齐，整体呈现自然的左右对称感。"
         f"{expression}\n\n"
         f"场景与全局风格统一：背景为干净、均匀的{bg}，通透不杂乱，铺满主体周围的全部背景区域。"
-        f"{bg}背景以及整体明暗光线必须 100% 沿用 <Picture 1> 原有的视觉风格、清晰度、材质纹理、轮廓特征与色彩饱和度来呈现，"
-        f"不出现与 <Picture 1> 不一致的模糊或风格割裂感，使{pet}与干净的{bg}背景自然融为一体，"
-        f"全图如同原生于 <Picture 1> 的同一幅完整作品。\n\n"
-        "去除 <Picture 1> 原有的背景与多余装饰物（包括原有项圈、胸背带或衣物）。画面中无其他道具、无其他动物、无文字、无水印。"
+        f"{bg}背景以及整体明暗光线必须 100% 沿用 {image_ref} 原有的视觉风格、清晰度、材质纹理、轮廓特征与色彩饱和度来呈现，"
+        f"不出现与 {image_ref} 不一致的模糊或风格割裂感，使{pet}与干净的{bg}背景自然融为一体，"
+        f"全图如同原生于 {image_ref} 的同一幅完整作品。\n\n"
+        f"去除 {image_ref} 原有的背景与多余装饰物（包括原有项圈、胸背带或衣物）。画面中无其他道具、无其他动物、无文字、无水印。"
     )
 
 
-def styled_idle_prompt(base_prompt: str, decoration: dict, species: str | None = None) -> str:
-    """按物种和已确认的背景与配饰组装待机图提示词。"""
+def styled_idle_prompt(
+    base_prompt: str, decoration: dict, species: str | None = None, *,
+    image_refs: tuple[str, str] = ("<Picture 1>", "<Picture 2>"),
+) -> str:
+    """返回按 decoration 组装的待机图提示词。species 缺省时从 base_prompt 推断，image_refs 对应原照和配饰。"""
+    pet_ref, acc_ref = image_refs
     bg_key = decoration["background"]
     bg = f"{BACKGROUNDS[bg_key]}（{BACKGROUND_NAMES[bg_key]}）"
     is_dog = species == "dog" or (not species and "狗狗" in base_prompt)
@@ -101,15 +107,15 @@ def styled_idle_prompt(base_prompt: str, decoration: dict, species: str | None =
 
     if is_dog:
         expression = (
-            "保持 <Picture 1> 原有的头顶轮廓、耳朵形态与毛色细节、眼距与脸颊毛发走向完全不变，"
+            f"保持 {pet_ref} 原有的头顶轮廓、耳朵形态与毛色细节、眼距与脸颊毛发走向完全不变，"
             "仅在原有嘴部位置自然微微张开一点、正中轻露一小截小舌尖，呈现自然放松且亲切的神态；"
-            "双眼自然睁开，完全沿用 <Picture 1> 的眼睛造型、大小、配色与表现方式。"
+            f"双眼自然睁开，完全沿用 {pet_ref} 的眼睛造型、大小、配色与表现方式。"
         )
     else:
         expression = (
-            "保持 <Picture 1> 原有的头顶轮廓、耳朵形态与毛色花纹、眼距、脸颊毛发走向与面部结构完全不变，"
-            "嘴巴自然闭合，保持 <Picture 1> 原有的自然放松神态；"
-            "双眼自然睁开，完全沿用 <Picture 1> 的眼睛造型、大小、配色与表现方式。"
+            f"保持 {pet_ref} 原有的头顶轮廓、耳朵形态与毛色花纹、眼距、脸颊毛发走向与面部结构完全不变，"
+            f"嘴巴自然闭合，保持 {pet_ref} 原有的自然放松神态；"
+            f"双眼自然睁开，完全沿用 {pet_ref} 的眼睛造型、大小、配色与表现方式。"
         )
 
     if has_accessory:
@@ -118,41 +124,41 @@ def styled_idle_prompt(base_prompt: str, decoration: dict, species: str | None =
             (ACCESSORY_NAMES.get(accessory_key, "装饰物"), "佩戴在动物身上最合理的对应位置", ""),
         )
         header = (
-            f"<Picture 1> 为宠物参考图，<Picture 2> 为{acc_name}装饰参考图。"
+            f"{pet_ref} 为宠物参考图，{acc_ref} 为{acc_name}装饰参考图。"
             f"生成一张横向 16:9 的完整画面，严格遵循以下分工：背景为干净、均匀的 {bg} 纯色背景；"
-            f"动物主体的外貌与视觉风格保持与 <Picture 1> 一致不变；动物自然佩戴 <Picture 2> 中的{acc_name}。"
+            f"动物主体的外貌与视觉风格保持与 {pet_ref} 一致不变；动物自然佩戴 {acc_ref} 中的{acc_name}。"
         )
         subject_extra = (
-            f"绝对不受 <Picture 2> 的风格或色调影响；除佩戴 <Picture 2> 中的{acc_name}外，"
-            "不要给动物穿其他衣物或饰品，不擅自添加 <Picture 1> 中不存在的纹理、花纹或额外特征。"
+            f"绝对不受 {acc_ref} 的风格或色调影响；除佩戴 {acc_ref} 中的{acc_name}外，"
+            f"不要给动物穿其他衣物或饰品，不擅自添加 {pet_ref} 中不存在的纹理、花纹或额外特征。"
         )
         accessory_section = (
-            f"装饰物佩戴（仅提取 <Picture 2> 中的{acc_name}）：去除 <Picture 2> 原有背景，"
-            f"将 <Picture 2> 中的{acc_name}清晰、完整地{acc_pos}。"
-            f"忠实保留 <Picture 2> 中{acc_name}原本的外形轮廓、结构细节、平整干净的原始表面与主色调"
+            f"装饰物佩戴（仅提取 {acc_ref} 中的{acc_name}）：去除 {acc_ref} 原有背景，"
+            f"将 {acc_ref} 中的{acc_name}清晰、完整地{acc_pos}。"
+            f"忠实保留 {acc_ref} 中{acc_name}原本的外形轮廓、结构细节、平整干净的原始表面与主色调"
             f"（不改变其原有材质质感，不凭空添加凹凸花纹、斑点或多余纹路），{acc_extra}"
             "按动物头身比例自然缩放并贴合，呈现合理的遮挡关系与轻柔贴合阴影，"
-            "仅调整其图像媒介与整体明暗光线，使其自然融入 <Picture 1> 的画面风格中。"
+            f"仅调整其图像媒介与整体明暗光线，使其自然融入 {pet_ref} 的画面风格中。"
         )
         blend_subject = f"佩戴{acc_name}的动物主体"
         cleanup = (
-            f"去除 <Picture 1> 和 <Picture 2> 原有的背景与多余元素。"
-            f"除 <Picture 2> 中的{acc_name}外，画面中无其他道具、无其他动物、无人物、无文字、无水印。"
+            f"去除 {pet_ref} 和 {acc_ref} 原有的背景与多余元素。"
+            f"除 {acc_ref} 中的{acc_name}外，画面中无其他道具、无其他动物、无人物、无文字、无水印。"
         )
     else:
         header = (
-            "<Picture 1> 为宠物参考图。生成一张横向 16:9 的完整画面，严格遵循以下分工："
+            f"{pet_ref} 为宠物参考图。生成一张横向 16:9 的完整画面，严格遵循以下分工："
             f"背景为干净、均匀的 {bg} 纯色背景；"
-            "动物主体的外貌与视觉风格保持与 <Picture 1> 一致不变；动物不佩戴任何装饰物。"
+            f"动物主体的外貌与视觉风格保持与 {pet_ref} 一致不变；动物不佩戴任何装饰物。"
         )
-        subject_extra = "不要给动物穿衣或佩戴任何饰品，不擅自添加 <Picture 1> 中不存在的纹理、花纹或额外特征。"
+        subject_extra = f"不要给动物穿衣或佩戴任何饰品，不擅自添加 {pet_ref} 中不存在的纹理、花纹或额外特征。"
         accessory_section = ""
         blend_subject = "动物主体"
-        cleanup = "去除 <Picture 1> 原有的背景与多余元素。画面中无其他道具、无其他动物、无人物、无文字、无水印。"
+        cleanup = f"去除 {pet_ref} 原有的背景与多余元素。画面中无其他道具、无其他动物、无人物、无文字、无水印。"
 
     subject_section = (
-        "主体严格还原（外貌与风格保持 <Picture 1> 不变）：<Picture 1> 中的动物作为唯一动物主体，"
-        "其外观与视觉风格必须与 <Picture 1> 一模一样，完全保留 <Picture 1> 的视觉风格、图像媒介、表面质感、"
+        f"主体严格还原（外貌与风格保持 {pet_ref} 不变）：{pet_ref} 中的动物作为唯一动物主体，"
+        f"其外观与视觉风格必须与 {pet_ref} 一模一样，完全保留 {pet_ref} 的视觉风格、图像媒介、表面质感、"
         "抽象程度、边缘轮廓特征、色彩体系，以及动物的轮廓造型、头脸比例、五官样式、眼睛形态大小与配色、"
         f"配色分布、花纹图案、耳朵形状与细节精细度，不做任何风格改动；{subject_extra}"
     )
@@ -165,9 +171,9 @@ def styled_idle_prompt(base_prompt: str, decoration: dict, species: str | None =
     scene_section = (
         f"场景背景与全局风格统一：背景为干净、均匀的 {bg} 纯色背景，通透不杂乱，"
         "铺满画面最下方纯黑色色块上方的全部背景区域；"
-        f"{bg} 背景以及整体明暗光线必须 100% 沿用 <Picture 1> 原有的视觉风格、清晰度、材质纹理、"
+        f"{bg} 背景以及整体明暗光线必须 100% 沿用 {pet_ref} 原有的视觉风格、清晰度、材质纹理、"
         f"轮廓特征与色彩饱和度来呈现，无抠图边缘或风格割裂感，使{blend_subject}与 {bg} 背景自然融为一体，"
-        "全图如同原生于 <Picture 1> 的同一幅完整作品。"
+        f"全图如同原生于 {pet_ref} 的同一幅完整作品。"
     )
 
     sections = [header, subject_section, pose_section]

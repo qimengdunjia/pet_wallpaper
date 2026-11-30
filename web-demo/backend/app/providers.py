@@ -10,7 +10,9 @@ import shutil
 import sys
 import time
 import types
+from functools import partial
 from io import BytesIO
+from math import ceil
 from pathlib import Path
 from typing import Awaitable, Callable
 from urllib.parse import quote, urlparse
@@ -51,6 +53,17 @@ ALGO_IMAGE_PRESETS, ALGO_VIDEO_PRESETS = _load_algo_presets()
 
 PersistRemoteFn = Callable[[dict], Awaitable[None]]
 ProgressFn = Callable[[str, int], Awaitable[None]]
+BeforeSubmitFn = Callable[[], Awaitable[None]]
+
+# 待机、左侧、中央、右侧的阶段名、提示词键及进度与 ComfyUI 对齐。
+KLING_VIDEO_STAGES = (
+    ("idle-video", "idle", 40),
+    ("left", "left", 55),
+    ("center", "center", 70),
+    ("right", "right", 85),
+)
+KLING_IMAGE_REFS = ("<<<image_1>>>", "<<<image_2>>>")
+KLING_PROMPT_MAX_CHARS = 2500
 
 
 class ProviderError(Exception):
@@ -59,6 +72,89 @@ class ProviderError(Exception):
     def __init__(self, message: str, resumable: bool = False):
         super().__init__(message)
         self.resumable = resumable
+
+
+def format_kling_image_prompt(prompt: str, *, has_accessory: bool = False) -> str:
+    """返回 Omni 图片提示词。prompt 为原文，has_accessory 表示是否提供第二张配饰参考图。"""
+    pet_ref, acc_ref = KLING_IMAGE_REFS
+    prompt = prompt.strip().replace("<Picture 1>", pet_ref).replace("<Picture 2>", acc_ref)
+    if pet_ref not in prompt:
+        prefix = f"{pet_ref} 为宠物参考图，{acc_ref} 为装饰物参考图。" if has_accessory else f"{pet_ref} 为宠物参考图。"
+        prompt = prefix + prompt
+    if len(prompt) > KLING_PROMPT_MAX_CHARS:
+        raise ProviderError(f"可灵图片提示词（含参考图占位符）不能超过 {KLING_PROMPT_MAX_CHARS} 字符")
+    return prompt
+
+
+def format_kling_video_prompt(prompt: str, *, model: str = "kling-3.0") -> str:
+    """保留 prompt 中的动作原文，按 model 补充静音约束及首尾帧引用，返回图生视频提示词。"""
+    if not any(keyword in prompt for keyword in ("背景音乐", "对话", "静音")):
+        prompt += "\n无字幕、无背景音乐、无对话。"
+    if model == "kling-4.0" and not any(ref in prompt for ref in ("@start", "@end")):
+        prompt = "@start为首帧，@end为尾帧，两者为同一张待机图。\n" + prompt
+    if len(prompt) > KLING_PROMPT_MAX_CHARS:
+        raise ProviderError(f"可灵视频提示词（含首尾帧和声音要求）不能超过 {KLING_PROMPT_MAX_CHARS} 字符")
+    return prompt
+
+
+def _pad_kling_image(image: Image.Image, min_edge: int) -> Image.Image:
+    width, height = image.size
+    target_w = max(width, min_edge, ceil(height / 2.5))
+    target_h = max(height, min_edge, ceil(width / 2.5))
+    if (target_w, target_h) == image.size:
+        return image
+    padded = Image.new("RGB", (target_w, target_h), (255, 255, 255))
+    padded.paste(image, ((target_w - width) // 2, (target_h - height) // 2))
+    return padded
+
+
+def _encode_kling_image(
+    path: Path, *, flatten_rgba: bool = False, min_edge: int = 300, max_bytes: int = 10 * 1024 * 1024,
+) -> str:
+    """读取 path 并返回合规的纯 Base64。flatten_rgba 强制铺白底，min_edge 和 max_bytes 限制尺寸与体积。"""
+    try:
+        with Image.open(path) as source:
+            width, height = source.size
+            transparent = "A" in source.getbands() or "a" in source.getbands() or "transparency" in source.info
+            if (
+                not flatten_rgba and not transparent and source.format in {"JPEG", "PNG"}
+                and min(width, height) >= min_edge and 0.4 <= width / height <= 2.5
+                and path.stat().st_size <= max_bytes
+            ):
+                return base64.b64encode(path.read_bytes()).decode("ascii")
+            if transparent or flatten_rgba:
+                white = Image.new("RGBA", source.size, (255, 255, 255, 255))
+                white.alpha_composite(source.convert("RGBA"))
+                image = white.convert("RGB")
+            else:
+                image = source.convert("RGB")
+    except (OSError, Image.DecompressionBombError) as exc:
+        raise ProviderError(f"无法读取可灵参考图：{path.name}") from exc
+
+    if max(width, height) < 320:
+        scale = 360 / max(width, height)
+        image = image.resize((max(1, round(width * scale)), max(1, round(height * scale))), Image.Resampling.LANCZOS)
+    image = _pad_kling_image(image, max(320, min_edge))
+
+    with BytesIO() as png:
+        image.save(png, format="PNG")
+        if png.tell() <= max_bytes:
+            return base64.b64encode(png.getbuffer()).decode("ascii")
+
+    # 先保留空间分辨率压缩 JPEG，再缩小过大的图片，始终保留合规短边和比例。
+    while True:
+        for quality in (95, 85, 70, 50, 30):
+            with BytesIO() as jpeg:
+                image.save(jpeg, format="JPEG", quality=quality, optimize=True)
+                if jpeg.tell() <= max_bytes:
+                    return base64.b64encode(jpeg.getbuffer()).decode("ascii")
+        shortest = min(image.size)
+        if shortest <= min_edge:
+            raise ProviderError(f"可灵参考图无法压缩至 {max_bytes} 字节以内：{path.name}")
+        scale = max(0.75, min_edge / shortest)
+        image = _pad_kling_image(
+            image.resize(tuple(round(edge * scale) for edge in image.size), Image.Resampling.LANCZOS), min_edge,
+        )
 
 
 class BaseGenerationProvider:
@@ -220,13 +316,14 @@ class MockGenerationProvider(BaseGenerationProvider):
 
 
 class KlingGenerationProvider(BaseGenerationProvider):
-    """接入可灵 API 的真实生成供应商：先生成待机图，再用同一张待机图生成左/中/右三段动作视频。"""
+    """通过可灵生成正面照，确认装扮后用同一张待机图生成四段视频。client 可注入 API 客户端。"""
 
     def __init__(self, settings: Settings, client: httpx.AsyncClient | None = None):
         self.settings = settings
         self.client = client or httpx.AsyncClient(timeout=90)
 
     async def close(self) -> None:
+        """关闭 API 客户端；无需参数，无返回值。"""
         await self.client.aclose()
 
     def _safe_message(self, value: object) -> str:
@@ -272,16 +369,13 @@ class KlingGenerationProvider(BaseGenerationProvider):
         return payload
 
     async def _submit_idle(
-        self, photo_path: Path, species: str, external_id: str, prompt: str | None = None,
-        *, accessory_path: Path | None = None, aspect_ratio: str = "16:9",
+        self, photo_path: Path, external_id: str, prompt: str, *,
+        before_submit: BeforeSubmitFn, accessory_path: Path | None = None, aspect_ratio: str = "16:9",
     ) -> str:
-        preset_key = "cat-idle" if species == "cat" else "dog-idle"
-        prompt = prompt or ALGO_IMAGE_PRESETS[preset_key]["prompt"]
-        images = [{"image": base64.b64encode(photo_path.read_bytes()).decode("ascii")}]
+        prompt = format_kling_image_prompt(prompt, has_accessory=bool(accessory_path))
+        images = [{"image": await asyncio.to_thread(_encode_kling_image, photo_path)}]
         if accessory_path:
-            with Image.open(accessory_path) as accessory, BytesIO() as buffer:
-                accessory.save(buffer, format="PNG")
-                images.append({"image": base64.b64encode(buffer.getvalue()).decode("ascii")})
+            images.append({"image": await asyncio.to_thread(_encode_kling_image, accessory_path, flatten_rgba=True)})
         payload = {
             "model_name": "kling-v3-omni",
             "prompt": prompt,
@@ -292,6 +386,7 @@ class KlingGenerationProvider(BaseGenerationProvider):
             "image_list": images,
             "result_type": "single",
         }
+        await before_submit()
         result = await self._request("POST", "/v1/images/omni-image", json=payload)
         task_id = (result.get("data") or {}).get("task_id")
         if not task_id:
@@ -310,19 +405,23 @@ class KlingGenerationProvider(BaseGenerationProvider):
         return str(state or ""), str(url) if url else None, msg
 
     async def _submit_action_video(
-        self, idle_path: Path, species: str, direction: str, prompt: str | None = None
+        self, idle_path: Path, prompt: str, *,
+        model: str, duration: int, resolution: str, before_submit: BeforeSubmitFn,
     ) -> str:
-        preset_key = f"{species}-{direction}"
-        prompt = prompt or ALGO_VIDEO_PRESETS[preset_key]["prompt"]
-        encoded = base64.b64encode(idle_path.read_bytes()).decode("ascii")
+        prompt = format_kling_video_prompt(prompt, model=model)
+        encoded = await asyncio.to_thread(_encode_kling_image, idle_path)
         # 严格复用同一张待机图作为首帧与尾帧
-        contents = [
-            {"type": "prompt", "text": prompt},
-            {"type": "first_frame", "url": encoded},
-            {"type": "last_frame", "url": encoded},
-        ]
-        settings = {"duration": 4, "resolution": "1080p", "multi_shot": False}
-        result = await self._request("POST", "/image-to-video/kling-3.0", json={"contents": contents, "settings": settings})
+        first_frame = {"type": "first_frame", "url": encoded}
+        last_frame = {"type": "last_frame", "url": encoded}
+        settings = {"duration": duration, "resolution": resolution}
+        if model == "kling-4.0":
+            first_frame["id"] = "start"
+            last_frame["id"] = "end"
+        else:
+            settings["multi_shot"] = False
+        contents = [{"type": "prompt", "text": prompt}, first_frame, last_frame]
+        await before_submit()
+        result = await self._request("POST", f"/image-to-video/{model}", json={"contents": contents, "settings": settings})
         task_id = (result.get("data") or {}).get("id")
         if not task_id:
             raise ProviderError("可灵视频响应缺少任务 ID")
@@ -416,98 +515,132 @@ class KlingGenerationProvider(BaseGenerationProvider):
         persist_remote: PersistRemoteFn,
         update_progress: ProgressFn,
     ) -> tuple[Path, dict[str, Path]]:
-        """生成或恢复可灵 job，返回本地待机图和使用该图生成的动作视频路径。"""
+        """按 job 快照和 pet 物种生成或恢复任务，回调保存状态和进度，返回成品图与各段视频的本地路径。"""
+        from .generation_settings import default_generation_settings
+
         output_dir.mkdir(parents=True, exist_ok=True)
         remote = dict(job.get("remote_tasks") or {})
-        prompts = (job.get("generation_config") or {}).get("prompts", {})
+        species = pet["species"]
+        defaults = default_generation_settings("kling")
+        config = job.get("generation_config") or defaults
+        saved_prompts = config.get("prompts") or {}
+        saved_prompts = saved_prompts.get(species, saved_prompts)
+        prompts = {key: saved_prompts.get(key) or value for key, value in defaults["prompts"][species].items()}
+        current_progress = job.get("progress", 0)
+        state_lock = asyncio.Lock()
 
-        # 正面照使用独立记录，旧任务仍以 idle 作为生图阶段。
+        async def advance(stage: str, progress: int) -> None:
+            nonlocal current_progress
+            async with state_lock:
+                if progress > current_progress:
+                    await update_progress(stage, progress)
+                    current_progress = progress
+
+        async def save_record(stage: str, **fields) -> None:
+            async with state_lock:
+                remote[stage] = {**remote.get(stage, {}), **fields}
+                await persist_remote(remote)
+
+        async def save_submission(stage: str, provider_id: str) -> None:
+            # 已收到任务 ID 时，即使兄弟阶段失败触发取消，也要先保存该 ID。
+            saving = asyncio.create_task(save_record(stage, state="running", provider_id=provider_id))
+            try:
+                await asyncio.shield(saving)
+            except asyncio.CancelledError:
+                await saving
+                raise
+
+        # 正面照单独记录，确认装扮后用原照重新生成横屏待机图。
         portrait_only = job.get("portrait_only")
         decoration = job.get("decoration")
         image_stage = "portrait" if portrait_only else "idle"
-        idle_rec = remote.get(image_stage, {})
+        if not portrait_only:
+            for stage, _, _ in KLING_VIDEO_STAGES:
+                record = remote.get(stage, {})
+                if record.get("state") == "submitting" and not record.get("provider_id"):
+                    raise ProviderError(f"{stage} 动作提交时服务中断，请核对控制台后再重新生成")
+
+        image_record = remote.get(image_stage, {})
         idle_path: Path | None = None
-        if idle_rec.get("state") == "complete" and idle_rec.get("file"):
-            candidate = output_dir / idle_rec["file"]
+        if image_record.get("state") == "complete" and image_record.get("file"):
+            candidate = output_dir / image_record["file"]
             if candidate.is_file():
                 idle_path = candidate
 
         if idle_path is None:
-            await update_progress(image_stage, 20)
-            if idle_rec.get("state") == "submitting" and not idle_rec.get("provider_id"):
-                raise ProviderError("待机图提交时服务中断，请先在可灵控制台确认后再重新发起")
-            if not idle_rec.get("provider_id"):
-                idle_rec = {"state": "submitting", "external_id": f"{job['id']}-{image_stage}"}
-                remote[image_stage] = idle_rec
-                await persist_remote(remote)
-                prompt = prompts.get("image") or ALGO_IMAGE_PRESETS[f"{pet['species']}-idle"]["prompt"]
-                if portrait_only:
-                    prompt = portrait_prompt(prompt, pet["species"])
-                elif decoration:
-                    prompt = styled_idle_prompt(prompt, decoration, pet["species"])
+            await advance(image_stage, 20)
+            provider_id = image_record.get("provider_id")
+            if not provider_id:
+                if image_record.get("state") == "submitting":
+                    name = "正面照" if portrait_only else "待机图"
+                    raise ProviderError(f"{name}提交时服务中断，请先在可灵控制台确认后再重新发起")
+                prompt = prompts["image"]
                 accessory_path = None
-                if decoration and decoration["accessory"] != "none":
-                    accessory_path = self.settings.assets_dir / "decoration" / f"{decoration['accessory']}.webp"
+                if portrait_only:
+                    prompt = portrait_prompt(prompt, species, image_ref=KLING_IMAGE_REFS[0])
+                elif decoration:
+                    prompt = styled_idle_prompt(prompt, decoration, species, image_refs=KLING_IMAGE_REFS)
+                    if decoration["accessory"] != "none":
+                        accessory_path = self.settings.assets_dir / "decoration" / f"{decoration['accessory']}.webp"
+                external_id = f"{job['id']}-{image_stage}"
                 provider_id = await self._submit_idle(
-                    Path(job["photo_path"]), pet["species"], idle_rec["external_id"], prompt,
+                    Path(job["photo_path"]), external_id, prompt,
+                    before_submit=partial(save_record, image_stage, state="submitting", external_id=external_id),
                     accessory_path=accessory_path,
                     aspect_ratio="1:1" if portrait_only else "16:9",
                 )
-                idle_rec.update(state="running", provider_id=provider_id)
-                await persist_remote(remote)
+                await save_submission(image_stage, provider_id)
 
             idle_path = await self._poll_and_download(
-                "image", idle_rec["provider_id"], output_dir / image_stage, self._query_idle
+                "image", provider_id, output_dir / image_stage, self._query_idle
             )
-            idle_rec.update(state="complete", file=idle_path.name)
-            remote[image_stage] = idle_rec
-            await persist_remote(remote)
+            await save_record(image_stage, state="complete", file=idle_path.name)
 
         if portrait_only:
             return idle_path, {}
 
-        # 确认后的新任务额外生成待机视频，旧任务继续恢复原来的三个热区。
-        action_paths: dict[str, Path] = {}
-        stage_progress = {"left": 45, "center": 70, "right": 90}
-        if decoration:
-            stage_progress = {"idle-video": 30, **stage_progress}
-        for direction, progress in stage_progress.items():
-            rec = remote.get(direction, {})
-            if rec.get("state") == "complete" and rec.get("file"):
-                existing = output_dir / rec["file"]
+        model = config.get("kling_video_model", self.settings.kling_video_model)
+        resolution = config.get("kling_video_resolution", self.settings.kling_video_resolution)
+        duration = config.get("kling_video_duration", self.settings.kling_video_duration)
+        video_slots = asyncio.Semaphore(self.settings.kling_video_concurrency)
+
+        async def render_video(stage: str, prompt_key: str, progress: int) -> Path:
+            record = remote.get(stage, {})
+            if record.get("state") == "complete" and record.get("file"):
+                existing = output_dir / record["file"]
                 if existing.is_file():
-                    action_paths[direction] = existing
-                    continue
+                    return existing
 
-            await update_progress(direction, progress)
-            if rec.get("state") == "submitting" and not rec.get("provider_id"):
-                raise ProviderError(f"{direction} 动作提交时服务中断，请核对控制台后再重新生成")
-            if not rec.get("provider_id"):
-                rec = {"state": "submitting", "external_id": f"{job['id']}-{direction}"}
-                remote[direction] = rec
-                await persist_remote(remote)
-                prompt_key = "idle" if direction == "idle-video" else direction
-                prompt = prompts.get(prompt_key)
-                if decoration:
-                    fallback = ALGO_VIDEO_PRESETS.get(f"{pet['species']}-{prompt_key}", {}).get(
-                        "prompt", "宠物保持正面姿态，自然眨眼和呼吸，首尾姿态一致。"
+            async with video_slots:
+                await advance(stage, progress)
+                provider_id = record.get("provider_id")
+                if not provider_id:
+                    prompt = prompts[prompt_key]
+                    if decoration:
+                        prompt = styled_video_prompt(prompt)
+                    provider_id = await self._submit_action_video(
+                        idle_path, prompt, model=model, resolution=resolution, duration=duration,
+                        before_submit=partial(
+                            save_record, stage, state="submitting", external_id=f"{job['id']}-{stage}",
+                        ),
                     )
-                    prompt = styled_video_prompt(prompt or fallback)
-                provider_id = await self._submit_action_video(idle_path, pet["species"], prompt_key, prompt)
-                rec.update(state="running", provider_id=provider_id)
-                remote[direction] = rec
-                await persist_remote(remote)
+                    await save_submission(stage, provider_id)
 
-            video_path = await self._poll_and_download(
-                "video", rec["provider_id"], output_dir / direction, self._query_video
-            )
-            rec.update(state="complete", file=video_path.name)
-            remote[direction] = rec
-            await persist_remote(remote)
-            action_paths[direction] = video_path
+                video_path = await self._poll_and_download(
+                    "video", provider_id, output_dir / stage, self._query_video
+                )
+                await save_record(stage, state="complete", file=video_path.name)
+                return video_path
 
-        await update_progress("validating", 96)
-        return idle_path, action_paths
+        tasks = [asyncio.create_task(render_video(*stage)) for stage in KLING_VIDEO_STAGES]
+        try:
+            videos = await asyncio.gather(*tasks)
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+        return idle_path, {stage: path for (stage, _, _), path in zip(KLING_VIDEO_STAGES, videos)}
 
 
 def build_provider(settings: Settings) -> BaseGenerationProvider:

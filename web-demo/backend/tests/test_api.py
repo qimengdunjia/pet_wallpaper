@@ -467,6 +467,7 @@ def test_wallpaper_switch_and_process_restart_recovery(tmp_path: Path):
 
 
 def test_kling_provider_pipeline_and_resume(tmp_path: Path):
+    """验证旧式可灵任务生成四段视频，并按落盘记录跳过已生成及已提交的阶段。"""
     import asyncio
 
     asyncio.run(_run_kling_provider_test(tmp_path))
@@ -480,6 +481,7 @@ async def _run_kling_provider_test(tmp_path: Path):
 
     submitted_video_frames: list[tuple[str, str]] = []
     post_paths: list[str] = []
+    video_queries: list[str] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         path = request.url.path
@@ -509,6 +511,7 @@ async def _run_kling_provider_test(tmp_path: Path):
                 )
             if path == "/tasks":
                 tid = request.url.params["task_ids"]
+                video_queries.append(tid)
                 return httpx.Response(
                     200,
                     json={
@@ -529,6 +532,7 @@ async def _run_kling_provider_test(tmp_path: Path):
 
     def fake_downloader(*args, **kwargs):
         def dl_handler(req: httpx.Request) -> httpx.Response:
+            assert "Authorization" not in req.headers
             if req.url.path.endswith(".jpg"):
                 return httpx.Response(200, content=sample_idle_bytes)
             return httpx.Response(200, content=sample_video_bytes)
@@ -562,24 +566,29 @@ async def _run_kling_provider_test(tmp_path: Path):
             update_progress,
         )
         assert idle_path.is_file()
-        assert set(action_paths.keys()) == {"left", "center", "right"}
-        assert len(submitted_video_frames) == 3
+        assert list(action_paths) == ["idle-video", "left", "center", "right"]
+        assert all(path.read_bytes() == sample_video_bytes for path in action_paths.values())
+        assert len(submitted_video_frames) == 4
+        assert all(record["state"] == "complete" for record in persisted_history[-1].values())
         expected_idle_b64 = base64.b64encode(sample_idle_bytes).decode("ascii")
         for first, last in submitted_video_frames:
             assert first == expected_idle_b64
             assert last == expected_idle_b64
 
-        # 断点续跑测试：idle 已完成，left 已有 provider_id，不应重复 POST idle 和 left
+        # 恢复时复用已有待机图、待机视频与左侧任务 ID。
         post_paths.clear()
+        video_queries.clear()
         out_dir2 = tmp_path / "out2"
         out_dir2.mkdir(parents=True, exist_ok=True)
         (out_dir2 / "idle.jpg").write_bytes(sample_idle_bytes)
-        await provider.generate(
+        (out_dir2 / "idle-video.mp4").write_bytes(sample_video_bytes)
+        _, resumed_paths = await provider.generate(
             {
                 "id": "jobk2",
                 "photo_path": str(photo_path),
                 "remote_tasks": {
                     "idle": {"state": "complete", "file": "idle.jpg"},
+                    "idle-video": {"state": "complete", "file": "idle-video.mp4"},
                     "left": {"state": "running", "provider_id": "vid-resumed-left"},
                 },
             },
@@ -588,8 +597,9 @@ async def _run_kling_provider_test(tmp_path: Path):
             persist_remote,
             update_progress,
         )
-        # 仅新提交了 center 和 right 两次 POST
+        assert list(resumed_paths) == list(action_paths)
         assert post_paths == ["/image-to-video/kling-3.0", "/image-to-video/kling-3.0"]
+        assert set(video_queries) == {"vid-resumed-left", "vid-task-5", "vid-task-6"}
     finally:
         providers_mod.httpx.AsyncClient = old_client_cls  # type: ignore[misc]
         await api_client.aclose()

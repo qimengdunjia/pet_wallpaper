@@ -9,11 +9,12 @@
 - [`app/config.py`](app/config.py)：读取 `.env` 与环境变量中的供应商地址、数据目录和设置密码
 - [`app/db.py`](app/db.py)：使用 SQLite WAL 持久化宠物档案、生成任务、生成设置以及壁纸版本
 - [`app/media.py`](app/media.py)：照片规范化校验、FFprobe 视频规格读取、版本资产完整性校验
-- [`app/providers.py`](app/providers.py)：`mock` 和 `kling` 生成适配器，可灵复用 `algorithm-lab` 的 PRD 提示词
+- [`app/providers.py`](app/providers.py)：`mock` 和 `kling` 生成适配器，可灵与 ComfyUI 共用分物种提示词和装扮模板
 - [`app/comfyui.py`](app/comfyui.py)：提交 MiniMax H3 生图和 Pika H3 视频任务，查询历史并下载成品
 - [`app/worker.py`](app/worker.py)：单实例任务锁、并发生成调度与进程重启恢复
 - [`app/main.py`](app/main.py)：API 路由、同源静态文件托管与 HTTP Range 支持
-- [`tests/test_api.py`](tests/test_api.py)：接口、幂等、Range 请求、重启恢复与可灵适配器单测
+- [`tests/test_api.py`](tests/test_api.py)：接口、幂等、Range 请求与重启恢复
+- [`tests/test_kling_provider.py`](tests/test_kling_provider.py)：可灵请求协议、装扮流程、并发和断点恢复的离线验证
 
 ## 配置与运行
 
@@ -38,7 +39,9 @@ ssh -N -L 127.0.0.1:18188:127.0.0.1:8188 z890ud
 ssh -N -L 127.0.0.1:18188:127.0.0.1:8188 -L 127.0.0.1:18189:127.0.0.1:8189 z890ud
 ```
 
-可灵需在 `web-demo/backend/.env` 中配置 `KLING_API_KEY`。通过装扮流程提交的可灵任务会生成待机和三个交互视频。可编辑分辨率用于 ComfyUI。设置页保存后立即作用于新任务，同时保存在 SQLite 中，重启后继续生效。`DEMO_PROVIDER` 用于首次保存之前的初始模式。
+可灵需在 `web-demo/backend/.env` 中配置 `KLING_API_KEY`。装扮流程先用 Omni Image 生成 1:1 正面照，确认后用原照与所选配饰生成 16:9 待机图。装扮任务与旧式任务均以同一待机图作为首尾帧，生成待机、左侧、中央和右侧四段视频。重启后按已保存的任务 ID 继续查询。若提交中断且缺少任务 ID，需先到可灵控制台核对。
+
+可灵视频默认使用 `kling-3.0`、`1080p` 和 4 秒，可通过 `KLING_VIDEO_MODEL`、`KLING_VIDEO_RESOLUTION`、`KLING_VIDEO_DURATION` 调整。创建任务时保存这三项参数。`KLING_VIDEO_CONCURRENCY` 控制每个任务同时提交、查询及下载的视频数，取值 1～4，默认 4。设置页中的输出尺寸用于 ComfyUI，设置保存后作用于新任务并保存在 SQLite 中。`DEMO_PROVIDER` 用于首次保存之前的初始模式。
 
 ## 装扮流程
 

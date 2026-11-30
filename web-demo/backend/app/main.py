@@ -551,6 +551,24 @@ def create_app(
                 if mock_fail_message:
                     mock_options["fail_message"] = mock_fail_message[:120]
 
+        generation_config = None
+        if retry_job:
+            generation_config = retry_job["generation_config"]
+        elif mode != "mock":
+            # 保存生成参数快照，供装扮确认、查询恢复及失败重试复用。
+            generation_config = {
+                "prompts": selected["prompts"][pet["species"]],
+                **{key: selected[key] for key in ("image_width", "image_height", "video_width", "video_height")},
+            }
+            if mode == "comfyui":
+                generation_config["comfyui_base_url"] = config.comfyui_base_url
+            if mode == "kling":
+                generation_config.update(
+                    kling_video_model=config.kling_video_model,
+                    kling_video_resolution=config.kling_video_resolution,
+                    kling_video_duration=config.kling_video_duration,
+                )
+
         try:
             if new_upload_path is not None:
                 new_upload_path.write_bytes(normalized)
@@ -561,11 +579,7 @@ def create_app(
                 provider=mode,
                 photo_path=saved_rel_photo,
                 mock_options=mock_options,
-                generation_config=retry_job["generation_config"] if retry_job else {
-                    "prompts": selected["prompts"][pet["species"]],
-                    **{key: selected[key] for key in ("image_width", "image_height", "video_width", "video_height")},
-                    **({"comfyui_base_url": config.comfyui_base_url} if mode == "comfyui" else {}),
-                } if mode != "mock" else None,
+                generation_config=generation_config,
                 staged=retry_job["staged"] if retry_job else require_decoration,
                 portrait_path=retry_job["portrait_path"] if retry_job else None,
                 decoration=retry_job["decoration"] if retry_job else None,

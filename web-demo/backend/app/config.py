@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal
+from typing import Literal, cast
 from urllib.parse import urlparse
 
 from dotenv import load_dotenv
@@ -15,6 +15,8 @@ WEB_DEMO_ROOT = BACKEND_ROOT.parent
 REPO_ROOT = WEB_DEMO_ROOT.parent
 
 ProviderMode = Literal["mock", "kling", "comfyui"]
+KlingVideoModel = Literal["kling-3.0", "kling-4.0"]
+KlingVideoResolution = Literal["720p", "1080p"]
 
 
 def _resolve_path(raw: str | None, default: Path, base: Path) -> Path:
@@ -28,6 +30,13 @@ def _parse_bool(raw: str | None, default: bool) -> bool:
     if raw is None or raw.strip() == "":
         return default
     return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _int_from_env(name: str, default: int) -> int:
+    try:
+        return int(os.getenv(name, str(default)))
+    except ValueError as exc:
+        raise ValueError(f"{name} 必须是整数") from exc
 
 
 def _comfyui_url(name: str, default: str = "") -> str:
@@ -62,6 +71,20 @@ class Settings:
     kling_task_timeout: float = 1800.0
     max_upload_bytes: int = 10 * 1024 * 1024
     disable_worker_lock: bool = False
+    kling_video_model: KlingVideoModel = "kling-3.0"  # 新任务默认使用的图生视频模型。
+    kling_video_resolution: KlingVideoResolution = "1080p"  # 新任务的成片分辨率。
+    kling_video_duration: int = 4  # 两个模型在 Demo 中共用 3～15 秒的取值范围。
+    kling_video_concurrency: int = 4  # 每个任务同时提交、查询和下载的视频数。
+
+    def __post_init__(self) -> None:
+        if self.kling_video_model not in {"kling-3.0", "kling-4.0"}:
+            raise ValueError("KLING_VIDEO_MODEL 仅支持 kling-3.0 或 kling-4.0")
+        if self.kling_video_resolution not in {"720p", "1080p"}:
+            raise ValueError("KLING_VIDEO_RESOLUTION 仅支持 720p 或 1080p")
+        if type(self.kling_video_duration) is not int or not 3 <= self.kling_video_duration <= 15:
+            raise ValueError("KLING_VIDEO_DURATION 必须是 3～15 之间的整数")
+        if type(self.kling_video_concurrency) is not int or not 1 <= self.kling_video_concurrency <= 4:
+            raise ValueError("KLING_VIDEO_CONCURRENCY 必须是 1～4 之间的整数")
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -105,4 +128,10 @@ class Settings:
             kling_poll_seconds=max(1.0, float(os.getenv("KLING_POLL_SECONDS", str(cls.kling_poll_seconds)))),
             kling_task_timeout=max(30.0, float(os.getenv("KLING_TASK_TIMEOUT_SECONDS", str(cls.kling_task_timeout)))),
             disable_worker_lock=_parse_bool(os.getenv("DEMO_DISABLE_WORKER_LOCK"), default=False),
+            kling_video_model=cast(KlingVideoModel, os.getenv("KLING_VIDEO_MODEL", cls.kling_video_model).strip()),
+            kling_video_resolution=cast(
+                KlingVideoResolution, os.getenv("KLING_VIDEO_RESOLUTION", cls.kling_video_resolution).strip()
+            ),
+            kling_video_duration=_int_from_env("KLING_VIDEO_DURATION", cls.kling_video_duration),
+            kling_video_concurrency=_int_from_env("KLING_VIDEO_CONCURRENCY", cls.kling_video_concurrency),
         )
