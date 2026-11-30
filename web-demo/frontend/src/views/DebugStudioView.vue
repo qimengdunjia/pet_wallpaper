@@ -1554,10 +1554,10 @@ onBeforeUnmount(() => {
             </div>
           </section>
 
-          <footer class="submit-bar">
+          <footer class="submit-bar" data-testid="debug-submit-bar">
             <p v-if="submitError" class="error-text" role="alert" data-testid="debug-submit-error">{{ submitError }}</p>
             <button
-              class="btn btn-primary"
+              class="btn btn-primary submit-btn"
               type="submit"
               :disabled="submitting"
               data-testid="debug-submit-btn"
@@ -1832,7 +1832,7 @@ onBeforeUnmount(() => {
   flex: 1;
   min-height: 0;
   overflow: auto;
-  padding: 54px 20px max(62px, calc(144 * var(--mastergo-unit)));
+  padding: 54px 20px max(140px, calc(236 * var(--mastergo-unit)));
   user-select: text;
   -webkit-user-select: text;
 }
@@ -2206,12 +2206,36 @@ onBeforeUnmount(() => {
 }
 
 .submit-bar {
+  position: fixed;
+  left: 50%;
+  bottom: max(56px, calc(144 * var(--mastergo-unit)));
+  transform: translateX(-50%);
+  z-index: 38;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  justify-content: flex-end;
-  gap: 12px;
-  padding: 4px 2px;
+  justify-content: center;
+  gap: 8px 12px;
+  width: max-content;
+  max-width: min(calc(100vw - 32px), 760px);
+  padding: 8px 10px;
+  border-radius: 26px;
+  background: rgba(249, 251, 255, 0.88);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  border: 1px solid var(--border-white);
+  box-shadow: 0 14px 34px rgba(18, 28, 79, 0.2);
+}
+
+.submit-bar .error-text {
+  padding-inline: 8px;
+  font-weight: 600;
+  text-align: center;
+}
+
+.submit-btn {
+  flex-shrink: 0;
+  min-width: 210px;
 }
 
 .error-text {
