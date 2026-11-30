@@ -94,8 +94,8 @@ const mockMeta = {
       multi_shot: false,
     },
     suggested_models: {
-      image_models: ["kling-v3-omni"],
-      image_resolutions: ["1k", "2k", "4k"],
+      image_models: ["kling-v3-omni", "kling-image-o1", "kling-4.0"],
+      image_resolutions: ["1k", "2k", "4k", "8k"],
       aspect_ratios: ["16:9", "1:1"],
       result_types: ["single", "series"],
       video_models: ["kling-3.0", "kling-4.0"],
@@ -269,6 +269,32 @@ describe("DebugStudioView", () => {
     expect(submittedForms[1].primarySource).toBe("debug-output:run-1:0");
     expect(submittedForms[1].params.model).toBe("kling-4.0");
     expect(submittedForms[1].params.duration).toBe(6);
+
+    // 4. 切回可灵生图并选择 kling-4.0，验证下拉选项完整展示及套用预设/提交
+    await wrapper.find('[data-testid="debug-media-image"]').trigger("click");
+    const imgModelSelect = wrapper.find('[data-testid="kling-img-model"]');
+    const optionValues = imgModelSelect.findAll("option").map((o) => o.element.getAttribute("value"));
+    expect(optionValues).toEqual(["kling-v3-omni", "kling-image-o1", "kling-4.0"]);
+    await imgModelSelect.setValue("kling-4.0");
+    expect(wrapper.text()).toContain("@image_1/@image_2");
+    await wrapper.find('[data-testid="apply-preset-btn"]').trigger("click");
+    await flushPromises();
+    const presetCall = fetchMock.mock.calls.find(([u, opt]) => {
+      if (u !== "/api/debug/preset-prompt") return false;
+      const body = JSON.parse(String(opt?.body || "{}"));
+      return body.provider === "kling" && body.media_type === "image";
+    });
+    expect(presetCall).toBeTruthy();
+    expect(JSON.parse(String(presetCall![1]?.body)).model_name).toBe("kling-4.0");
+
+    await wrapper.find('[data-testid="kling-img-n"]').setValue("2");
+    await wrapper.find("form.form-panel").trigger("submit");
+    await flushPromises();
+    expect(submittedForms).toHaveLength(3);
+    expect(submittedForms[2].provider).toBe("kling");
+    expect(submittedForms[2].mediaType).toBe("image");
+    expect(submittedForms[2].params.model_name).toBe("kling-4.0");
+    expect(submittedForms[2].params.n).toBe(2);
 
     wrapper.unmount();
   });

@@ -15,6 +15,7 @@ WEB_DEMO_ROOT = BACKEND_ROOT.parent
 REPO_ROOT = WEB_DEMO_ROOT.parent
 
 ProviderMode = Literal["mock", "kling", "comfyui"]
+KlingImageModel = Literal["kling-v3-omni", "kling-image-o1", "kling-4.0"]
 KlingVideoModel = Literal["kling-3.0", "kling-4.0"]
 KlingVideoResolution = Literal["720p", "1080p"]
 
@@ -71,12 +72,15 @@ class Settings:
     kling_task_timeout: float = 1800.0
     max_upload_bytes: int = 10 * 1024 * 1024
     disable_worker_lock: bool = False
+    kling_image_model: KlingImageModel = "kling-v3-omni"  # 新任务默认使用的生图模型。
     kling_video_model: KlingVideoModel = "kling-3.0"  # 新任务默认使用的图生视频模型。
     kling_video_resolution: KlingVideoResolution = "1080p"  # 新任务的成片分辨率。
     kling_video_duration: int = 4  # 两个模型在 Demo 中共用 3～15 秒的取值范围。
     kling_video_concurrency: int = 4  # 每个任务同时提交、查询和下载的视频数。
 
     def __post_init__(self) -> None:
+        if self.kling_image_model not in {"kling-v3-omni", "kling-image-o1", "kling-4.0"}:
+            raise ValueError("KLING_IMAGE_MODEL 仅支持 kling-v3-omni、kling-image-o1 或 kling-4.0")
         if self.kling_video_model not in {"kling-3.0", "kling-4.0"}:
             raise ValueError("KLING_VIDEO_MODEL 仅支持 kling-3.0 或 kling-4.0")
         if self.kling_video_resolution not in {"720p", "1080p"}:
@@ -128,6 +132,9 @@ class Settings:
             kling_poll_seconds=max(1.0, float(os.getenv("KLING_POLL_SECONDS", str(cls.kling_poll_seconds)))),
             kling_task_timeout=max(30.0, float(os.getenv("KLING_TASK_TIMEOUT_SECONDS", str(cls.kling_task_timeout)))),
             disable_worker_lock=_parse_bool(os.getenv("DEMO_DISABLE_WORKER_LOCK"), default=False),
+            kling_image_model=cast(
+                KlingImageModel, os.getenv("KLING_IMAGE_MODEL", cls.kling_image_model).strip()
+            ),
             kling_video_model=cast(KlingVideoModel, os.getenv("KLING_VIDEO_MODEL", cls.kling_video_model).strip()),
             kling_video_resolution=cast(
                 KlingVideoResolution, os.getenv("KLING_VIDEO_RESOLUTION", cls.kling_video_resolution).strip()

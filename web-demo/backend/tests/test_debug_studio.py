@@ -76,6 +76,8 @@ def test_debug_endpoints_require_settings_token_and_return_meta_and_presets(tmp_
         meta = meta_resp.json()
         assert "test-secret-kling-key" not in json.dumps(meta)
         assert meta["kling"]["api_key_configured"] is True
+        assert "kling-4.0" in meta["kling"]["suggested_models"]["image_models"]
+        assert "8k" in meta["kling"]["suggested_models"]["image_resolutions"]
         assert meta["comfyui"]["endpoints"] == ["http://comfy.local:8188", "http://comfy2.local:8189"]
         assert meta["comfyui"]["image_defaults"]["steps"] == 6
         assert meta["comfyui"]["video_defaults"]["lora_name"].endswith(".safetensors")
@@ -117,6 +119,25 @@ def test_debug_endpoints_require_settings_token_and_return_meta_and_presets(tmp_
         assert "<<<image_1>>>" in p_data["prompt"]
         assert p_data["recommended_params"] == {"aspect_ratio": "1:1"}
         assert p_data["secondary_source"] is None
+
+        # 测试 Kling 4.0 待机图预设（16:9，使用 @image_1 / @image_2）
+        v4_preset = client.post(
+            "/api/debug/preset-prompt",
+            headers=headers,
+            json={
+                "provider": "kling",
+                "media_type": "image",
+                "preset": "idle",
+                "species": "cat",
+                "accessory": "bow-tie",
+                "model_name": "kling-4.0",
+            },
+        )
+        assert v4_preset.status_code == 200
+        v4_data = v4_preset.json()
+        assert "@image_1" in v4_data["prompt"]
+        assert "@image_2" in v4_data["prompt"]
+        assert v4_data["recommended_params"] == {"aspect_ratio": "16:9"}
 
         # 测试视频预设（开启与关闭装扮一致性约束）
         vid_with = client.post(
@@ -512,3 +533,104 @@ def test_kling_image_multi_output_and_video_modes(tmp_path: Path):
         assert body3["contents"][0]["text"] == "向前迈步"
         assert len(body3["contents"]) == 2  # 仅 prompt + first_frame
         assert body3["settings"] == {"duration": 5, "resolution": "1080p", "multi_shot": True}
+
+
+def test_kling_image_4_0_single_and_series_debug(tmp_path: Path):
+    """验证调试台选择 kling-4.0 生图时调用 /image-generation/kling-4.0 与 /tasks，并支持 single/series 与配饰参考。"""
+    recorded_requests: list[tuple[str, dict]] = []
+    png_bytes = _make_png_bytes(400, 400)
+
+    async def kling_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "cdn.kling.test":
+            return httpx.Response(200, content=png_bytes)
+        assert request.headers["Authorization"] == "Bearer test-secret-kling-key"
+        if request.method == "POST" and request.url.path == "/image-generation/kling-4.0":
+            body = json.loads(request.content)
+            recorded_requests.append((request.url.path, body))
+            return httpx.Response(200, json={"code": 0, "data": {"id": f"kling-img4-{len(recorded_requests)}"}})
+        if request.method == "GET" and request.url.path == "/tasks":
+            tid = request.url.params["task_ids"]
+            outputs = [{"type": "image", "url": "https://cdn.kling.test/v4-0.png"}]
+            if tid == "kling-img4-2":
+                outputs.append({"type": "image", "url": "https://cdn.kling.test/v4-1.png"})
+            return httpx.Response(
+                200,
+                json={"code": 0, "data": [{"id": tid, "status": "succeeded", "outputs": outputs}]},
+            )
+        raise AssertionError(f"未预期的可灵请求: {request.method} {request.url}")
+
+    app = create_app(_build_test_settings(tmp_path))
+    app.state.debug_runner._kling_client = httpx.AsyncClient(transport=httpx.MockTransport(kling_handler))
+    app.state.debug_runner._owns_kling_client = True
+
+    with TestClient(app) as client:
+        token = _unlock(client)
+        headers = {"Authorization": f"Bearer {token}"}
+
+        # 1. single 模式 + 配饰参考图 + 自动将 <<<image_1>>> 转为 @image_1
+        single_resp = client.post(
+            "/api/debug/runs",
+            headers=headers,
+            data={
+                "provider": "kling",
+                "media_type": "image",
+                "params_json": json.dumps({
+                    "prompt": "让 <<<image_1>>> 佩戴 <<<image_2>>> 居中坐好",
+                    "auto_format_prompt": True,
+                    "model_name": "kling-4.0",
+                    "resolution": "4k",
+                    "aspect_ratio": "16:9",
+                    "n": 1,
+                    "result_type": "single",
+                }),
+                "primary_source": "sample:cat",
+                "secondary_source": "accessory:bow-tie",
+            },
+        )
+        assert single_resp.status_code == 202
+        single_run = _wait_run_done(client, token, single_resp.json()["run"]["id"])
+        assert single_run["status"] == "ready"
+        assert len(single_run["outputs"]) == 1
+        path1, body1 = recorded_requests[0]
+        assert path1 == "/image-generation/kling-4.0"
+        assert body1["contents"][0] == {"type": "prompt", "text": "让 @image_1 佩戴 @image_2 居中坐好"}
+        assert body1["contents"][1]["type"] == "refer_image"
+        assert body1["contents"][1]["id"] == "image_1"
+        assert body1["contents"][2]["type"] == "refer_image"
+        assert body1["contents"][2]["id"] == "image_2"
+        assert body1["settings"] == {"result_type": "single", "resolution": "4k", "aspect_ratio": "16:9", "n": 1}
+        assert single_run["request_payload"]["body"]["contents"][1]["url"].startswith("<base64 ")
+
+        # 2. series 模式（使用 series_amount，支持 extra_payload.settings 合并）
+        series_resp = client.post(
+            "/api/debug/runs",
+            headers=headers,
+            data={
+                "provider": "kling",
+                "media_type": "image",
+                "params_json": json.dumps({
+                    "prompt": "生成一组宠物表情",
+                    "auto_format_prompt": True,
+                    "model_name": "kling-4.0",
+                    "resolution": "8k",
+                    "aspect_ratio": "1:1",
+                    "n": 4,
+                    "result_type": "series",
+                    "extra_payload": {"settings": {"aspect_ratio": "4:3"}},
+                }),
+                "primary_source": "sample:dog",
+            },
+        )
+        assert series_resp.status_code == 202
+        series_run = _wait_run_done(client, token, series_resp.json()["run"]["id"])
+        assert series_run["status"] == "ready"
+        assert len(series_run["outputs"]) == 2
+        path2, body2 = recorded_requests[1]
+        assert path2 == "/image-generation/kling-4.0"
+        assert body2["contents"][0]["text"].startswith("@image_1 为宠物参考图。")
+        assert body2["settings"] == {
+            "result_type": "series",
+            "resolution": "8k",
+            "aspect_ratio": "4:3",
+            "series_amount": 4,
+        }

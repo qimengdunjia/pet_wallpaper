@@ -126,6 +126,14 @@ def test_prompt_formatting_normalizes_references_and_enforces_final_length():
     with pytest.raises(ProviderError, match="视频提示词.*2500"):
         format_kling_video_prompt("猫" * 2500, model="kling-4.0")
 
+    assert format_kling_image_prompt(
+        "  对比 <Picture 1> 和 <<<image_2>>>。  ", has_accessory=True, model_name="kling-4.0",
+    ) == "对比 @image_1 和 @image_2。"
+    assert format_kling_image_prompt("保持居中。", has_accessory=True, model_name="kling-4.0") == (
+        "@image_1 为宠物参考图，@image_2 为装饰物参考图。保持居中。"
+    )
+    assert len(format_kling_image_prompt("猫" * 3000, model_name="kling-4.0")) > 3000
+
 
 @pytest.mark.parametrize("asset, size", [
     ("bandana", (420, 320)), ("bow-tie", (420, 320)), ("glasses", (500, 320)), ("santa-hat", (360, 320)),
@@ -184,6 +192,7 @@ def test_image_encoding_respects_byte_limit(tmp_path: Path):
 
 
 @pytest.mark.parametrize(("name", "value"), [
+    ("KLING_IMAGE_MODEL", "kling-image-unknown"),
     ("KLING_VIDEO_MODEL", "kling-4.0-flash"),
     ("KLING_VIDEO_RESOLUTION", "4k"),
     ("KLING_VIDEO_DURATION", "3.5"),
@@ -203,15 +212,19 @@ def test_invalid_kling_video_environment(monkeypatch: pytest.MonkeyPatch, name: 
 def test_kling_video_environment_defaults_and_overrides(monkeypatch: pytest.MonkeyPatch):
     """验证缺省配置以及 4.0、720p、15 秒和单并发环境变量。"""
     monkeypatch.setattr("app.config.load_dotenv", lambda *_args, **_kwargs: None)
+    monkeypatch.delenv("KLING_IMAGE_MODEL", raising=False)
     for suffix in ("MODEL", "RESOLUTION", "DURATION", "CONCURRENCY"):
         monkeypatch.delenv(f"KLING_VIDEO_{suffix}", raising=False)
     base = Settings.from_env()
+    assert base.kling_image_model == "kling-v3-omni"
     assert (base.kling_video_model, base.kling_video_resolution, base.kling_video_duration, base.kling_video_concurrency) == (
         "kling-3.0", "1080p", 4, 4,
     )
+    monkeypatch.setenv("KLING_IMAGE_MODEL", "kling-4.0")
     for suffix, value in {"MODEL": "kling-4.0", "RESOLUTION": "720p", "DURATION": "15", "CONCURRENCY": "1"}.items():
         monkeypatch.setenv(f"KLING_VIDEO_{suffix}", value)
     custom = Settings.from_env()
+    assert custom.kling_image_model == "kling-4.0"
     assert (custom.kling_video_model, custom.kling_video_resolution, custom.kling_video_duration, custom.kling_video_concurrency) == (
         "kling-4.0", "720p", 15, 1,
     )
@@ -247,11 +260,19 @@ class _KlingStub:
             self.posts.append((path, payload))
             if path == "/v1/images/omni-image":
                 return self.success({"task_id": "portrait" if payload["aspect_ratio"] == "1:1" else "idle"})
+            if path == "/image-generation/kling-4.0":
+                return self.success({"id": "img4-portrait" if payload["settings"]["aspect_ratio"] == "1:1" else "img4-idle"})
             assert path in {"/image-to-video/kling-3.0", "/image-to-video/kling-4.0"}
             return self.success({"id": str(len(self.posts))})
         assert request.method == "GET"
         if path == "/tasks":
             task = request.url.params["task_ids"]
+            if task in {"img4-portrait", "img4-idle"}:
+                name = "portrait.png" if task == "img4-portrait" else "idle.jpg"
+                return self.success([{
+                    "id": task, "status": "succeeded",
+                    "outputs": [{"type": "image", "url": f"https://media.example.com/{name}"}],
+                }])
             return self.success([{
                 "id": task, "status": "succeeded",
                 "outputs": [{"type": "video", "url": f"https://media.example.com/{task}.mp4"}],
@@ -556,3 +577,58 @@ def test_video_failure_cancels_siblings_and_keeps_provider_ids(
         assert all(state[stage]["state"] == "complete" for stage in STAGES)
 
     asyncio.run(run())
+
+
+def test_staged_generation_with_kling_image_4_0(kling_stub: tuple[Settings, _KlingStub]):
+    """验证配置 kling-4.0 生图模型时，正面照和装扮待机图均走 /image-generation/kling-4.0 与 /tasks。"""
+    settings, stub = kling_stub
+    initial = replace(settings, kling_image_model="kling-4.0", kling_video_model="kling-4.0")
+    photo = BytesIO()
+    Image.new("RGB", (640, 480), (80, 90, 100)).save(photo, format="JPEG")
+    app = create_app(initial, KlingGenerationProvider(initial, AsyncClient(transport=httpx.MockTransport(stub.api))))
+    with TestClient(app) as client:
+        pet_id = client.post("/api/pets", json={"species": "dog"}).json()["pet"]["id"]
+        resp = client.post(
+            "/api/generations",
+            data={"pet_id": pet_id, "idempotency_key": "kling-img4", "require_decoration": "true"},
+            files={"photo": ("photo.jpg", photo.getvalue(), "image/jpeg")},
+        )
+        assert resp.status_code == 202
+        job_id = resp.json()["job"]["id"]
+        _wait_status(client, job_id, "awaiting_decoration")
+        stored = app.state.db.get_job_any(job_id)
+        assert stored["generation_config"]["kling_image_model"] == "kling-4.0"
+        original = base64.b64encode((initial.data_dir / stored["photo_path"]).read_bytes()).decode("ascii")
+        base_prompt = stored["generation_config"]["prompts"]["image"]
+        assert stub.posts[0] == (
+            "/image-generation/kling-4.0",
+            {
+                "contents": [
+                    {"type": "prompt", "text": portrait_prompt(base_prompt, "dog", image_ref="@image_1")},
+                    {"type": "refer_image", "id": "image_1", "url": original},
+                ],
+                "settings": {"result_type": "single", "resolution": "2k", "aspect_ratio": "1:1", "n": 1},
+            },
+        )
+
+        decoration = {"background": "blue", "accessory": "glasses"}
+        confirm = client.post("/api/generations/confirm", json={"choices": [{"job_id": job_id, **decoration}]})
+        assert confirm.status_code == 200
+        _wait_status(client, job_id, "ready")
+
+    accessory_path = settings.assets_dir / "decoration" / "glasses.webp"
+    acc_b64 = _encode_kling_image(accessory_path, flatten_rgba=True)
+    assert stub.posts[1] == (
+        "/image-generation/kling-4.0",
+        {
+            "contents": [
+                {
+                    "type": "prompt",
+                    "text": styled_idle_prompt(base_prompt, decoration, "dog", image_refs=("@image_1", "@image_2")),
+                },
+                {"type": "refer_image", "id": "image_1", "url": original},
+                {"type": "refer_image", "id": "image_2", "url": acc_b64},
+            ],
+            "settings": {"result_type": "single", "resolution": "2k", "aspect_ratio": "16:9", "n": 1},
+        },
+    )

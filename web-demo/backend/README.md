@@ -39,7 +39,7 @@ ssh -N -L 127.0.0.1:18188:127.0.0.1:8188 z890ud
 ssh -N -L 127.0.0.1:18188:127.0.0.1:8188 -L 127.0.0.1:18189:127.0.0.1:8189 z890ud
 ```
 
-可灵需在 `web-demo/backend/.env` 中配置 `KLING_API_KEY`。装扮流程先用 Omni Image 生成 1:1 正面照，确认后用原照与所选配饰生成 16:9 待机图。装扮任务与旧式任务均以同一待机图作为首尾帧，生成待机、左侧、中央和右侧四段视频。重启后按已保存的任务 ID 继续查询。若提交中断且缺少任务 ID，需先到可灵控制台核对。
+可灵需在 `web-demo/backend/.env` 中配置 `KLING_API_KEY`。装扮流程先用可灵图片接口（支持 `kling-v3-omni`、`kling-image-o1` 或 `kling-4.0`，可通过 `KLING_IMAGE_MODEL` 配置，默认 `kling-v3-omni`）生成 1:1 正面照，确认后用原照与所选配饰生成 16:9 待机图。装扮任务与旧式任务均以同一待机图作为首尾帧，生成待机、左侧、中央和右侧四段视频。重启后按已保存的任务 ID 继续查询。若提交中断且缺少任务 ID，需先到可灵控制台核对。
 
 可灵视频默认使用 `kling-3.0`、`1080p` 和 4 秒，可通过 `KLING_VIDEO_MODEL`、`KLING_VIDEO_RESOLUTION`、`KLING_VIDEO_DURATION` 调整。创建任务时保存这三项参数。`KLING_VIDEO_CONCURRENCY` 控制每个任务同时提交、查询及下载的视频数，取值 1～4，默认 4。设置页中的输出尺寸用于 ComfyUI，设置保存后作用于新任务并保存在 SQLite 中。`DEMO_PROVIDER` 用于首次保存之前的初始模式。
 

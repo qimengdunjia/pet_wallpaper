@@ -14,7 +14,7 @@ from functools import partial
 from io import BytesIO
 from math import ceil
 from pathlib import Path
-from typing import Awaitable, Callable
+from typing import Any, Awaitable, Callable, Literal
 from urllib.parse import quote, urlparse
 
 import httpx
@@ -63,7 +63,9 @@ KLING_VIDEO_STAGES = (
     ("right", "right", 85),
 )
 KLING_IMAGE_REFS = ("<<<image_1>>>", "<<<image_2>>>")
+KLING_IMAGE_4_REFS = ("@image_1", "@image_2")
 KLING_PROMPT_MAX_CHARS = 2500
+KLING_4_IMAGE_PROMPT_MAX_CHARS = 6000
 
 
 class ProviderError(Exception):
@@ -74,16 +76,104 @@ class ProviderError(Exception):
         self.resumable = resumable
 
 
-def format_kling_image_prompt(prompt: str, *, has_accessory: bool = False) -> str:
-    """返回 Omni 图片提示词。prompt 为原文，has_accessory 表示是否提供第二张配饰参考图。"""
-    pet_ref, acc_ref = KLING_IMAGE_REFS
+def format_kling_image_prompt(
+    prompt: str, *, has_accessory: bool = False, model_name: str = "kling-v3-omni",
+) -> str:
+    """返回可灵图片提示词。prompt 为原文，has_accessory 表示是否提供第二张配饰参考图。"""
+    is_v4 = model_name == "kling-4.0"
+    pet_ref, acc_ref = KLING_IMAGE_4_REFS if is_v4 else KLING_IMAGE_REFS
     prompt = prompt.strip().replace("<Picture 1>", pet_ref).replace("<Picture 2>", acc_ref)
+    if is_v4:
+        prompt = prompt.replace(KLING_IMAGE_REFS[0], pet_ref).replace(KLING_IMAGE_REFS[1], acc_ref)
     if pet_ref not in prompt:
         prefix = f"{pet_ref} 为宠物参考图，{acc_ref} 为装饰物参考图。" if has_accessory else f"{pet_ref} 为宠物参考图。"
         prompt = prefix + prompt
-    if len(prompt) > KLING_PROMPT_MAX_CHARS:
-        raise ProviderError(f"可灵图片提示词（含参考图占位符）不能超过 {KLING_PROMPT_MAX_CHARS} 字符")
+    max_chars = KLING_4_IMAGE_PROMPT_MAX_CHARS if is_v4 else KLING_PROMPT_MAX_CHARS
+    if len(prompt) > max_chars:
+        raise ProviderError(f"可灵图片提示词（含参考图占位符）不能超过 {max_chars} 字符")
     return prompt
+
+
+def build_kling_image_payload(
+    *,
+    model_name: str,
+    prompt: str,
+    primary_b64: str,
+    secondary_b64: str | None = None,
+    resolution: str = "2k",
+    aspect_ratio: str = "16:9",
+    n: int = 1,
+    result_type: str = "single",
+    external_task_id: str | None = None,
+) -> tuple[str, dict[str, Any]]:
+    """按可灵图片模型构造接口路径与请求体（kling-4.0 使用 /image-generation/kling-4.0）。"""
+    if model_name == "kling-4.0":
+        contents: list[dict[str, Any]] = [
+            {"type": "prompt", "text": prompt},
+            {"type": "refer_image", "id": "image_1", "url": primary_b64},
+        ]
+        if secondary_b64 is not None:
+            contents.append({"type": "refer_image", "id": "image_2", "url": secondary_b64})
+        settings_obj: dict[str, Any] = {
+            "result_type": result_type,
+            "resolution": resolution,
+            "aspect_ratio": aspect_ratio,
+        }
+        if result_type == "series":
+            settings_obj["series_amount"] = max(2, min(10, n))
+        else:
+            settings_obj["n"] = min(9, max(1, n))
+        return "/image-generation/kling-4.0", {"contents": contents, "settings": settings_obj}
+
+    images = [{"image": primary_b64}]
+    if secondary_b64 is not None:
+        images.append({"image": secondary_b64})
+    payload: dict[str, Any] = {
+        "model_name": model_name,
+        "prompt": prompt,
+        "resolution": resolution,
+        "aspect_ratio": aspect_ratio,
+        "n": n,
+        "image_list": images,
+        "result_type": result_type,
+    }
+    if external_task_id:
+        payload["external_task_id"] = external_task_id
+    return "/v1/images/omni-image", payload
+
+
+def parse_kling4_task_outputs(
+    data: Any,
+    task_id: str,
+    expected_type: Literal["image", "video"],
+    safe_message_fn: Callable[[object], str],
+) -> tuple[str, list[str], str]:
+    """解析可灵 4.0 /tasks 查询结果列表，返回状态、对应类型的产物 URL 列表和脱敏消息。"""
+    label = "图片" if expected_type == "image" else "视频"
+    if not isinstance(data, list):
+        raise ProviderError(f"可灵{label}查询结构异常", True)
+    task = next(
+        (item for item in data if isinstance(item, dict) and str(item.get("id") or item.get("task_id") or "") == task_id),
+        None,
+    )
+    if not task:
+        raise ProviderError(f"未在可灵查询到该{label}任务", True)
+    state = str(task.get("status") or task.get("task_status") or "")
+    outputs = task.get("outputs") or []
+    if expected_type == "image":
+        urls = [
+            str(item["url"])
+            for item in outputs
+            if isinstance(item, dict) and item.get("type") in (None, "image") and item.get("url")
+        ]
+    else:
+        urls = [
+            str(item["url"])
+            for item in outputs
+            if isinstance(item, dict) and item.get("type") == "video" and item.get("url")
+        ]
+    msg = safe_message_fn(task.get("message") or task.get("task_status_msg") or "")
+    return state, urls, msg
 
 
 def format_kling_video_prompt(prompt: str, *, model: str = "kling-3.0") -> str:
@@ -370,25 +460,31 @@ class KlingGenerationProvider(BaseGenerationProvider):
 
     async def _submit_idle(
         self, photo_path: Path, external_id: str, prompt: str, *,
-        before_submit: BeforeSubmitFn, accessory_path: Path | None = None, aspect_ratio: str = "16:9",
+        before_submit: BeforeSubmitFn, accessory_path: Path | None = None,
+        aspect_ratio: str = "16:9", model_name: str = "kling-v3-omni",
     ) -> str:
-        prompt = format_kling_image_prompt(prompt, has_accessory=bool(accessory_path))
-        images = [{"image": await asyncio.to_thread(_encode_kling_image, photo_path)}]
-        if accessory_path:
-            images.append({"image": await asyncio.to_thread(_encode_kling_image, accessory_path, flatten_rgba=True)})
-        payload = {
-            "model_name": "kling-v3-omni",
-            "prompt": prompt,
-            "resolution": "2k",
-            "aspect_ratio": aspect_ratio,
-            "n": 1,
-            "external_task_id": external_id,
-            "image_list": images,
-            "result_type": "single",
-        }
+        prompt = format_kling_image_prompt(prompt, has_accessory=bool(accessory_path), model_name=model_name)
+        primary_b64 = await asyncio.to_thread(_encode_kling_image, photo_path)
+        secondary_b64 = (
+            await asyncio.to_thread(_encode_kling_image, accessory_path, flatten_rgba=True)
+            if accessory_path
+            else None
+        )
+        path, payload = build_kling_image_payload(
+            model_name=model_name,
+            prompt=prompt,
+            primary_b64=primary_b64,
+            secondary_b64=secondary_b64,
+            resolution="2k",
+            aspect_ratio=aspect_ratio,
+            n=1,
+            result_type="single",
+            external_task_id=external_id,
+        )
         await before_submit()
-        result = await self._request("POST", "/v1/images/omni-image", json=payload)
-        task_id = (result.get("data") or {}).get("task_id")
+        result = await self._request("POST", path, json=payload)
+        data = result.get("data") or {}
+        task_id = data.get("id") if model_name == "kling-4.0" else data.get("task_id")
         if not task_id:
             raise ProviderError("可灵图片响应缺少 task_id")
         return str(task_id)
@@ -403,6 +499,11 @@ class KlingGenerationProvider(BaseGenerationProvider):
         url = images[0].get("url") if images else None
         msg = self._safe_message(task.get("task_status_msg", ""))
         return str(state or ""), str(url) if url else None, msg
+
+    async def _query_idle_4_0(self, task_id: str) -> tuple[str, str | None, str]:
+        result = await self._request("GET", "/tasks", params={"task_ids": task_id})
+        state, urls, msg = parse_kling4_task_outputs(result.get("data"), task_id, "image", self._safe_message)
+        return state, urls[0] if urls else None, msg
 
     async def _submit_action_video(
         self, idle_path: Path, prompt: str, *,
@@ -429,17 +530,8 @@ class KlingGenerationProvider(BaseGenerationProvider):
 
     async def _query_video(self, task_id: str) -> tuple[str, str | None, str]:
         result = await self._request("GET", "/tasks", params={"task_ids": task_id})
-        data = result.get("data")
-        if not isinstance(data, list):
-            raise ProviderError("可灵视频查询结构异常", True)
-        task = next((item for item in data if str(item.get("id")) == task_id), None)
-        if not task:
-            raise ProviderError("未在可灵查询到该视频任务", True)
-        state = task.get("status")
-        outputs = task.get("outputs") or []
-        url = next((item.get("url") for item in outputs if item.get("type") == "video"), None)
-        msg = self._safe_message(task.get("message", ""))
-        return str(state or ""), str(url) if url else None, msg
+        state, urls, msg = parse_kling4_task_outputs(result.get("data"), task_id, "video", self._safe_message)
+        return state, urls[0] if urls else None, msg
 
     async def _download_file(self, kind: str, url: str, target_stem: Path) -> Path:
         parsed = urlparse(url)
@@ -567,6 +659,8 @@ class KlingGenerationProvider(BaseGenerationProvider):
             if candidate.is_file():
                 idle_path = candidate
 
+        image_model = config.get("kling_image_model", self.settings.kling_image_model)
+        image_refs = KLING_IMAGE_4_REFS if image_model == "kling-4.0" else KLING_IMAGE_REFS
         if idle_path is None:
             await advance(image_stage, 20)
             provider_id = image_record.get("provider_id")
@@ -577,9 +671,9 @@ class KlingGenerationProvider(BaseGenerationProvider):
                 prompt = prompts["image"]
                 accessory_path = None
                 if portrait_only:
-                    prompt = portrait_prompt(prompt, species, image_ref=KLING_IMAGE_REFS[0])
+                    prompt = portrait_prompt(prompt, species, image_ref=image_refs[0])
                 elif decoration:
-                    prompt = styled_idle_prompt(prompt, decoration, species, image_refs=KLING_IMAGE_REFS)
+                    prompt = styled_idle_prompt(prompt, decoration, species, image_refs=image_refs)
                     if decoration["accessory"] != "none":
                         accessory_path = self.settings.assets_dir / "decoration" / f"{decoration['accessory']}.webp"
                 external_id = f"{job['id']}-{image_stage}"
@@ -588,11 +682,13 @@ class KlingGenerationProvider(BaseGenerationProvider):
                     before_submit=partial(save_record, image_stage, state="submitting", external_id=external_id),
                     accessory_path=accessory_path,
                     aspect_ratio="1:1" if portrait_only else "16:9",
+                    model_name=image_model,
                 )
                 await save_submission(image_stage, provider_id)
 
+            query_idle_fn = self._query_idle_4_0 if image_model == "kling-4.0" else self._query_idle
             idle_path = await self._poll_and_download(
-                "image", provider_id, output_dir / image_stage, self._query_idle
+                "image", provider_id, output_dir / image_stage, query_idle_fn
             )
             await save_record(image_stage, state="complete", file=idle_path.name)
 

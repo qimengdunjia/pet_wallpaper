@@ -848,6 +848,7 @@ def create_app(
                 generation_config["comfyui_base_url"] = config.comfyui_base_url
             if mode == "kling":
                 generation_config.update(
+                    kling_image_model=config.kling_image_model,
                     kling_video_model=config.kling_video_model,
                     kling_video_resolution=config.kling_video_resolution,
                     kling_video_duration=config.kling_video_duration,

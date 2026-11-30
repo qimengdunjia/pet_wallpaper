@@ -212,6 +212,22 @@ const mergedComfyOptions = computed(() => {
   };
 });
 
+const klingOptions = computed(() => {
+  const s = meta.value?.kling.suggested_models;
+  const uniq = (list: string[] | undefined, fallback: string[], current: string) => {
+    const base = list?.length ? list : fallback;
+    return current && !base.includes(current) ? [...base, current] : base;
+  };
+  return {
+    imageModels: uniq(s?.image_models, ["kling-v3-omni", "kling-image-o1", "kling-4.0"], klingImage.model_name),
+    imageResolutions: uniq(s?.image_resolutions, ["1k", "2k", "4k", "8k"], klingImage.resolution),
+    aspectRatios: uniq(s?.aspect_ratios, ["16:9", "1:1", "9:16", "4:3", "3:4", "3:2", "2:3", "21:9", "auto"], klingImage.aspect_ratio),
+    resultTypes: uniq(s?.result_types, ["single", "series"], klingImage.result_type),
+    videoModels: uniq(s?.video_models, ["kling-3.0", "kling-4.0"], klingVideo.model),
+    videoResolutions: uniq(s?.video_resolutions, ["720p", "1080p"], klingVideo.resolution),
+  };
+});
+
 const petImageSources = computed(() => {
   const list: Array<{ id: string; label: string; url: string }> = [];
   for (const pet of petState.pets) {
@@ -421,6 +437,12 @@ async function applyPreset() {
       background: presetBackground.value,
       accessory: presetAccessory.value,
       include_decoration_constraint: includeDecorationConstraint.value,
+      model_name:
+        provider.value === "kling"
+          ? mediaType.value === "image"
+            ? klingImage.model_name
+            : klingVideo.model
+          : undefined,
     });
     activePrompt.value = res.prompt;
     activePresetLabel.value = res.preset_label;
@@ -1179,7 +1201,12 @@ onBeforeUnmount(() => {
               </template>
               <label v-else-if="provider === 'kling' && mediaType === 'image'" class="check-row">
                 <input v-model="klingImage.auto_format_prompt" type="checkbox" />
-                <span>自动格式化（转换 <code>&lt;Picture 1/2&gt;</code> → <code>&lt;&lt;&lt;image_1/2&gt;&gt;&gt;</code> 并补前缀）</span>
+                <span v-if="klingImage.model_name === 'kling-4.0'">
+                  自动格式化（转换 <code>&lt;Picture 1/2&gt;</code> / <code>&lt;&lt;&lt;image_1/2&gt;&gt;&gt;</code> → <code>@image_1/@image_2</code> 并补前缀）
+                </span>
+                <span v-else>
+                  自动格式化（转换 <code>&lt;Picture 1/2&gt;</code> → <code>&lt;&lt;&lt;image_1/2&gt;&gt;&gt;</code> 并补前缀）
+                </span>
               </label>
               <label v-else class="check-row">
                 <input v-model="klingVideo.auto_format_prompt" type="checkbox" />
@@ -1430,33 +1457,53 @@ onBeforeUnmount(() => {
               <div class="param-grid three-cols">
                 <label class="field-item">
                   <span>模型 (model_name)</span>
-                  <input
+                  <select
                     v-model="klingImage.model_name"
                     class="input-field compact-input"
-                    list="dl-kling-img-model"
                     data-testid="kling-img-model"
-                  />
+                  >
+                    <option v-for="m in klingOptions.imageModels" :key="m" :value="m">{{ m }}</option>
+                  </select>
                 </label>
                 <label class="field-item">
                   <span>分辨率 (resolution)</span>
-                  <input v-model="klingImage.resolution" class="input-field compact-input" list="dl-kling-img-res" />
+                  <select v-model="klingImage.resolution" class="input-field compact-input">
+                    <option v-for="m in klingOptions.imageResolutions" :key="m" :value="m">{{ m }}</option>
+                  </select>
                 </label>
                 <label class="field-item">
                   <span>宽高比 (aspect_ratio)</span>
-                  <input
+                  <select
                     v-model="klingImage.aspect_ratio"
                     class="input-field compact-input"
-                    list="dl-kling-ratio"
                     data-testid="kling-img-ratio"
+                  >
+                    <option v-for="m in klingOptions.aspectRatios" :key="m" :value="m">{{ m }}</option>
+                  </select>
+                </label>
+                <label class="field-item">
+                  <span>
+                    {{
+                      klingImage.model_name === "kling-4.0" && klingImage.result_type === "series"
+                        ? "组图张数 (series_amount: 2–10)"
+                        : "生成张数 (n: 1–9)"
+                    }}
+                  </span>
+                  <input
+                    v-model.number="klingImage.n"
+                    class="input-field compact-input"
+                    type="number"
+                    :min="klingImage.model_name === 'kling-4.0' && klingImage.result_type === 'series' ? 2 : 1"
+                    :max="klingImage.model_name === 'kling-4.0' && klingImage.result_type === 'series' ? 10 : 9"
+                    step="1"
+                    data-testid="kling-img-n"
                   />
                 </label>
                 <label class="field-item">
-                  <span>生成张数 (n: 1–9)</span>
-                  <input v-model.number="klingImage.n" class="input-field compact-input" type="number" min="1" max="9" step="1" data-testid="kling-img-n" />
-                </label>
-                <label class="field-item">
                   <span>结果类型 (result_type)</span>
-                  <input v-model="klingImage.result_type" class="input-field compact-input" list="dl-kling-result-type" />
+                  <select v-model="klingImage.result_type" class="input-field compact-input">
+                    <option v-for="m in klingOptions.resultTypes" :key="m" :value="m">{{ m }}</option>
+                  </select>
                 </label>
               </div>
             </template>
@@ -1466,21 +1513,23 @@ onBeforeUnmount(() => {
               <div class="param-grid three-cols">
                 <label class="field-item">
                   <span>模型 (model)</span>
-                  <input
+                  <select
                     v-model="klingVideo.model"
                     class="input-field compact-input"
-                    list="dl-kling-vid-model"
                     data-testid="kling-vid-model"
-                  />
+                  >
+                    <option v-for="m in klingOptions.videoModels" :key="m" :value="m">{{ m }}</option>
+                  </select>
                 </label>
                 <label class="field-item">
                   <span>分辨率 (resolution)</span>
-                  <input
+                  <select
                     v-model="klingVideo.resolution"
                     class="input-field compact-input"
-                    list="dl-kling-vid-res"
                     data-testid="kling-vid-res"
-                  />
+                  >
+                    <option v-for="m in klingOptions.videoResolutions" :key="m" :value="m">{{ m }}</option>
+                  </select>
                 </label>
                 <label class="field-item">
                   <span>时长 (duration: 3–15s)</span>
@@ -1531,7 +1580,9 @@ onBeforeUnmount(() => {
                   <p class="field-hint">
                     {{
                       mediaType === "image"
-                        ? "可选：合并到可灵 /v1/images/omni-image 请求体顶层的额外 JSON 字段。"
+                        ? klingImage.model_name === "kling-4.0"
+                          ? "可选：合并到可灵 /image-generation/kling-4.0 请求体（settings 字段会合并到 settings 内，其余字段合入顶层）。"
+                          : "可选：合并到可灵 /v1/images/omni-image 请求体顶层的额外 JSON 字段。"
                         : "可选：合并到可灵视频接口 settings 对象中的额外 JSON 字段（例如 cfg_scale、sound 等）。"
                     }}
                   </p>
@@ -1805,24 +1856,6 @@ onBeforeUnmount(() => {
     </datalist>
     <datalist id="dl-comfy-dtype">
       <option v-for="m in mergedComfyOptions.weightDtypes" :key="m" :value="m" />
-    </datalist>
-    <datalist id="dl-kling-img-model">
-      <option v-for="m in meta?.kling.suggested_models.image_models || []" :key="m" :value="m" />
-    </datalist>
-    <datalist id="dl-kling-img-res">
-      <option v-for="m in meta?.kling.suggested_models.image_resolutions || []" :key="m" :value="m" />
-    </datalist>
-    <datalist id="dl-kling-ratio">
-      <option v-for="m in meta?.kling.suggested_models.aspect_ratios || []" :key="m" :value="m" />
-    </datalist>
-    <datalist id="dl-kling-result-type">
-      <option v-for="m in meta?.kling.suggested_models.result_types || []" :key="m" :value="m" />
-    </datalist>
-    <datalist id="dl-kling-vid-model">
-      <option v-for="m in meta?.kling.suggested_models.video_models || []" :key="m" :value="m" />
-    </datalist>
-    <datalist id="dl-kling-vid-res">
-      <option v-for="m in meta?.kling.suggested_models.video_resolutions || []" :key="m" :value="m" />
     </datalist>
   </section>
 </template>

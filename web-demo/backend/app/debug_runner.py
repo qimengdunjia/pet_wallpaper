@@ -16,7 +16,7 @@ from urllib.parse import quote, urlparse
 
 import httpx
 from PIL import Image, UnidentifiedImageError
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from .comfyui import _compress_reference, _flatten_rgba_to_white, _queue_prompt_ids
 from .comfyui_workflows import (
@@ -47,11 +47,14 @@ from .decoration import (
 )
 from .media import AssetValidationError, inspect_image, inspect_video
 from .providers import (
+    KLING_IMAGE_4_REFS,
     KLING_IMAGE_REFS,
     ProviderError,
     _encode_kling_image,
+    build_kling_image_payload,
     format_kling_image_prompt,
     format_kling_video_prompt,
+    parse_kling4_task_outputs,
 )
 
 logger = logging.getLogger(__name__)
@@ -228,10 +231,17 @@ class KlingImageParams(BaseModel):
     model_name: str = Field(default="kling-v3-omni", min_length=1, max_length=120)
     resolution: str = Field(default="2k", min_length=1, max_length=32)
     aspect_ratio: str = Field(default="16:9", min_length=1, max_length=32)
-    n: int = Field(default=1, ge=1, le=9)
+    n: int = Field(default=1, ge=1, le=10)
     result_type: str = Field(default="single", min_length=1, max_length=32)
     flatten_secondary_rgba: bool = True
     extra_payload: dict[str, Any] | None = None
+
+    @model_validator(mode="after")
+    def check_count_bounds(self) -> "KlingImageParams":
+        is_series_v4 = self.model_name == "kling-4.0" and self.result_type == "series"
+        if not is_series_v4 and self.n > 9:
+            raise ValueError("single 模式生成张数 n 必须在 1～9 之间")
+        return self
 
 
 class KlingVideoParams(BaseModel):
@@ -257,6 +267,7 @@ class PresetPromptRequest(BaseModel):
     background: Literal["cream", "pink", "blue", "lavender"] = "blue"
     accessory: Literal["none", "bow-tie", "bandana", "glasses", "santa-hat"] = "none"
     include_decoration_constraint: bool = True
+    model_name: str | None = None
 
 
 def build_preset_prompt(
@@ -265,9 +276,10 @@ def build_preset_prompt(
 ) -> dict[str, Any]:
     """根据分支、任务类型与物种装扮参数构造与正式流程一致的提示词和推荐参数。"""
     species_prompts = current_settings["prompts"][req.species]
+    kling_refs = KLING_IMAGE_4_REFS if req.model_name == "kling-4.0" else KLING_IMAGE_REFS
     if req.media_type == "image":
         if req.preset == "portrait":
-            image_ref = KLING_IMAGE_REFS[0] if req.provider == "kling" else "<Picture 1>"
+            image_ref = kling_refs[0] if req.provider == "kling" else "<Picture 1>"
             prompt = portrait_prompt(species_prompts["image"], req.species, image_ref=image_ref)
             recommended: dict[str, Any] = (
                 {"width": PORTRAIT_IMAGE_SIZE[0], "height": PORTRAIT_IMAGE_SIZE[1]}
@@ -281,7 +293,7 @@ def build_preset_prompt(
                 "preset_label": f"正面照 · {'猫咪' if req.species == 'cat' else '狗狗'}",
             }
         # 待机图 (16:9)
-        image_refs = KLING_IMAGE_REFS if req.provider == "kling" else ("<Picture 1>", "<Picture 2>")
+        image_refs = kling_refs if req.provider == "kling" else ("<Picture 1>", "<Picture 2>")
         decoration = {"background": req.background, "accessory": req.accessory}
         prompt = styled_idle_prompt(species_prompts["image"], decoration, req.species, image_refs=image_refs)
         recommended = (
@@ -381,6 +393,7 @@ def build_debug_meta(settings: Settings, current_generation_settings: dict) -> d
             "base_url": settings.kling_base_url,
             "image_defaults": KlingImageParams(
                 prompt=current_generation_settings["prompts"]["cat"]["image"],
+                model_name=settings.kling_image_model,
             ).model_dump(exclude={"extra_payload"}),
             "video_defaults": KlingVideoParams(
                 prompt=current_generation_settings["prompts"]["cat"]["idle"],
@@ -389,8 +402,8 @@ def build_debug_meta(settings: Settings, current_generation_settings: dict) -> d
                 duration=settings.kling_video_duration,
             ).model_dump(exclude={"extra_settings"}),
             "suggested_models": {
-                "image_models": ["kling-v3-omni", "kling-image-o1"],
-                "image_resolutions": ["1k", "2k", "4k"],
+                "image_models": ["kling-v3-omni", "kling-image-o1", "kling-4.0"],
+                "image_resolutions": ["1k", "2k", "4k", "8k"],
                 "aspect_ratios": ["16:9", "1:1", "9:16", "4:3", "3:4", "3:2", "2:3", "21:9", "auto"],
                 "result_types": ["single", "series"],
                 "video_models": ["kling-3.0", "kling-4.0"],
@@ -1008,32 +1021,43 @@ class DebugRunner:
 
         if media_type == "image":
             params = KlingImageParams.model_validate(run["params"])
+            is_v4 = params.model_name == "kling-4.0"
             final_prompt = (
-                format_kling_image_prompt(params.prompt, has_accessory=bool(secondary_path))
+                format_kling_image_prompt(
+                    params.prompt, has_accessory=bool(secondary_path), model_name=params.model_name
+                )
                 if params.auto_format_prompt
                 else params.prompt.strip()
             )
-            images = [{"image": await asyncio.to_thread(_encode_kling_image, primary_path)}]
-            if secondary_path is not None:
-                images.append({
-                    "image": await asyncio.to_thread(
-                        _encode_kling_image, secondary_path, flatten_rgba=params.flatten_secondary_rgba
-                    )
-                })
-            payload: dict[str, Any] = {
-                "model_name": params.model_name,
-                "prompt": final_prompt,
-                "resolution": params.resolution,
-                "aspect_ratio": params.aspect_ratio,
-                "n": params.n,
-                "external_task_id": f"dbg-{run_id}",
-                "image_list": images,
-                "result_type": params.result_type,
-            }
+            primary_b64 = await asyncio.to_thread(_encode_kling_image, primary_path)
+            secondary_b64 = (
+                await asyncio.to_thread(
+                    _encode_kling_image, secondary_path, flatten_rgba=params.flatten_secondary_rgba
+                )
+                if secondary_path is not None
+                else None
+            )
+            path, payload = build_kling_image_payload(
+                model_name=params.model_name,
+                prompt=final_prompt,
+                primary_b64=primary_b64,
+                secondary_b64=secondary_b64,
+                resolution=params.resolution,
+                aspect_ratio=params.aspect_ratio,
+                n=params.n,
+                result_type=params.result_type,
+                external_task_id=f"dbg-{run_id}",
+            )
             if params.extra_payload:
-                payload.update(params.extra_payload)
+                if is_v4:
+                    for key, value in params.extra_payload.items():
+                        if key == "settings" and isinstance(value, dict):
+                            payload["settings"].update(value)
+                        else:
+                            payload[key] = value
+                else:
+                    payload.update(params.extra_payload)
 
-            path = "/v1/images/omni-image"
             self.db.update_debug_run(
                 run_id,
                 stage="submitting",
@@ -1042,7 +1066,8 @@ class DebugRunner:
                 request_payload={"method": "POST", "path": path, "body": _sanitize_for_storage(payload)},
             )
             submitted = await self._kling_request("POST", path, json=payload)
-            task_id = (submitted.get("data") or {}).get("task_id")
+            data_obj = submitted.get("data") or {}
+            task_id = data_obj.get("id") if is_v4 else data_obj.get("task_id")
             if not task_id:
                 raise ProviderError("可灵图片接口响应缺少 task_id")
             task_id = str(task_id)
@@ -1052,15 +1077,22 @@ class DebugRunner:
             errors = 0
             while time.monotonic() < deadline:
                 try:
-                    polled = await self._kling_request("GET", f"/v1/images/omni-image/{quote(task_id, safe='')}")
-                    task = polled.get("data")
-                    if not isinstance(task, dict):
-                        raise ProviderError("可灵图片查询结构异常", True)
-                    state = str(task.get("task_status") or "")
-                    msg = self._safe_kling_message(task.get("task_status_msg", ""))
-                    if state in {"succeed", "succeeded"}:
+                    if is_v4:
+                        polled = await self._kling_request("GET", "/tasks", params={"task_ids": task_id})
+                        state, urls, msg = parse_kling4_task_outputs(
+                            polled.get("data"), task_id, "image", self._safe_kling_message
+                        )
+                    else:
+                        polled = await self._kling_request("GET", f"/v1/images/omni-image/{quote(task_id, safe='')}")
+                        task = polled.get("data")
+                        if not isinstance(task, dict):
+                            raise ProviderError("可灵图片查询结构异常", True)
+                        state = str(task.get("task_status") or "")
+                        msg = self._safe_kling_message(task.get("task_status_msg", ""))
                         image_items = (task.get("task_result") or {}).get("images") or []
                         urls = [str(item["url"]) for item in image_items if isinstance(item, dict) and item.get("url")]
+
+                    if state in {"succeed", "succeeded"}:
                         if not urls:
                             raise ProviderError("可灵图片任务已完成，但下载地址为空", True)
                         self.db.update_debug_run(run_id, stage="downloading", progress=85)
@@ -1142,21 +1174,10 @@ class DebugRunner:
         while time.monotonic() < deadline:
             try:
                 polled = await self._kling_request("GET", "/tasks", params={"task_ids": task_id})
-                data = polled.get("data")
-                if not isinstance(data, list):
-                    raise ProviderError("可灵视频查询结构异常", True)
-                task = next((item for item in data if str(item.get("id")) == task_id), None)
-                if not task:
-                    raise ProviderError("未在可灵查询到该视频任务", True)
-                state = str(task.get("status") or "")
-                msg = self._safe_kling_message(task.get("message", ""))
+                state, urls, msg = parse_kling4_task_outputs(
+                    polled.get("data"), task_id, "video", self._safe_kling_message
+                )
                 if state in {"succeed", "succeeded"}:
-                    outputs = task.get("outputs") or []
-                    urls = [
-                        str(item["url"])
-                        for item in outputs
-                        if isinstance(item, dict) and item.get("type") == "video" and item.get("url")
-                    ]
                     if not urls:
                         raise ProviderError("可灵视频任务已完成，但下载地址为空", True)
                     self.db.update_debug_run(run_id, stage="downloading", progress=85)
