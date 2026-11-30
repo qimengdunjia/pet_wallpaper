@@ -1,0 +1,1184 @@
+"""文件用途：为网页 Demo 调试台提供 ComfyUI 与可灵的图片/视频独立调试执行引擎、参数模型与预设辅助。"""
+
+from __future__ import annotations
+
+import asyncio
+import copy
+import logging
+import re
+import shutil
+import time
+import uuid
+from io import BytesIO
+from pathlib import Path
+from typing import Any, Literal
+from urllib.parse import quote, urlparse
+
+import httpx
+from PIL import Image, UnidentifiedImageError
+from pydantic import BaseModel, Field, field_validator
+
+from .comfyui import _compress_reference, _flatten_rgba_to_white, _queue_prompt_ids
+from .comfyui_workflows import (
+    CLIP,
+    DEFAULT_IMAGE_UNET,
+    DEFAULT_IMAGE_VAE,
+    DEFAULT_VIDEO_LORA,
+    DEFAULT_VIDEO_SAMPLE_SIZE,
+    DEFAULT_VIDEO_SIGMAS,
+    DEFAULT_VIDEO_UNET,
+    DEFAULT_VIDEO_VAE,
+    FPS,
+    OUTPUT_NODE,
+    align_h3_video_frames,
+    image_workflow,
+    video_workflow,
+)
+from .config import Settings
+from .db import DemoDatabase
+from .decoration import (
+    ACCESSORY_NAMES,
+    BACKGROUND_NAMES,
+    BACKGROUNDS,
+    PORTRAIT_IMAGE_SIZE,
+    portrait_prompt,
+    styled_idle_prompt,
+    styled_video_prompt,
+)
+from .media import AssetValidationError, inspect_image, inspect_video
+from .providers import (
+    KLING_IMAGE_REFS,
+    ProviderError,
+    _encode_kling_image,
+    format_kling_image_prompt,
+    format_kling_video_prompt,
+)
+
+logger = logging.getLogger(__name__)
+
+DebugProvider = Literal["comfyui", "kling"]
+DebugMediaType = Literal["image", "video"]
+DebugPreset = Literal["portrait", "idle", "idle-video", "left", "center", "right"]
+
+IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
+
+
+def validate_http_endpoint(raw: str) -> str:
+    """校验并返回去除末尾斜杠的 HTTP/HTTPS 端点地址。"""
+    url = raw.strip().rstrip("/")
+    parsed = urlparse(url)
+    if (
+        parsed.scheme not in {"http", "https"}
+        or not parsed.hostname
+        or parsed.username
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise ValueError("ComfyUI 地址必须是合法的 HTTP 或 HTTPS URL，且不能包含凭据或查询参数")
+    return url
+
+
+def _sanitize_for_storage(value: Any) -> Any:
+    """将请求体中的超长 base64 字段替换为脱敏摘要，便于前端查看调试请求结构。"""
+    if isinstance(value, dict):
+        sanitized: dict[str, Any] = {}
+        for key, item in value.items():
+            if key in {"image", "url"} and isinstance(item, str) and len(item) > 256 and not item.startswith("http"):
+                sanitized[key] = f"<base64 {len(item)} chars>"
+            else:
+                sanitized[key] = _sanitize_for_storage(item)
+        return sanitized
+    if isinstance(value, list):
+        return [_sanitize_for_storage(item) for item in value]
+    return value
+
+
+def _replace_placeholders(value: Any, mapping: dict[str, str]) -> Any:
+    """在自定义 ComfyUI workflow JSON 中替换 {{PRIMARY_IMAGE}} 等占位符。"""
+    if isinstance(value, dict):
+        return {k: _replace_placeholders(v, mapping) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_replace_placeholders(item, mapping) for item in value]
+    if isinstance(value, str):
+        result = value
+        for placeholder, replacement in mapping.items():
+            result = result.replace(placeholder, replacement)
+        return result
+    return value
+
+
+def _inspect_debug_image(path: Path) -> dict:
+    """读取调试图片元数据，兼容 JPEG/PNG/WEBP。"""
+    try:
+        return inspect_image(path)
+    except AssetValidationError:
+        with Image.open(path) as img:
+            width, height = img.size
+            fmt = (img.format or path.suffix.lstrip(".")).lower()
+        return {
+            "format": fmt,
+            "mime": f"image/{'jpeg' if fmt == 'jpg' else fmt}",
+            "width": width,
+            "height": height,
+            "size_bytes": path.stat().st_size,
+        }
+
+
+def save_uploaded_debug_image(content: bytes, target_dir: Path, stem: str) -> Path:
+    """校验上传图片并按原格式无损落盘到调试输入目录。"""
+    if not content:
+        raise ValueError("上传的参考图为空")
+    try:
+        with Image.open(BytesIO(content)) as img:
+            img.verify()
+        with Image.open(BytesIO(content)) as img:
+            fmt = (img.format or "").upper()
+            width, height = img.size
+            if width <= 0 or height <= 0:
+                raise ValueError("图片尺寸无效")
+    except (UnidentifiedImageError, OSError, Image.DecompressionBombError) as exc:
+        raise ValueError("无法解析参考图，请上传有效的 PNG、JPEG 或 WEBP 图片") from exc
+
+    ext_map = {"JPEG": ".jpg", "PNG": ".png", "WEBP": ".webp"}
+    ext = ext_map.get(fmt)
+    if not ext:
+        raise ValueError("调试参考图仅支持 JPEG、PNG 或 WEBP 格式")
+    target_dir.mkdir(parents=True, exist_ok=True)
+    target = target_dir / f"{stem}{ext}"
+    target.write_bytes(content)
+    return target
+
+
+class ComfyUIImageParams(BaseModel):
+    """ComfyUI 图片生成调试参数。"""
+
+    base_url: str = ""
+    prompt: str = Field(min_length=1, max_length=6000)
+    auto_prefix_prompt: bool = True
+    width: int = Field(default=2560, ge=128, le=4096)
+    height: int = Field(default=1440, ge=128, le=4096)
+    seed: int = Field(default=49, ge=0, le=2**63 - 1)
+    steps: int = Field(default=6, ge=1, le=100)
+    cfg: float = Field(default=1.0, ge=0.0, le=30.0)
+    sampler_name: str = Field(default="euler", min_length=1, max_length=120)
+    scheduler: str = Field(default="simple", min_length=1, max_length=120)
+    denoise: float = Field(default=1.0, ge=0.0, le=1.0)
+    unet_name: str = Field(default=DEFAULT_IMAGE_UNET, min_length=1, max_length=260)
+    weight_dtype: str = Field(default="default", min_length=1, max_length=64)
+    clip_name: str = Field(default=CLIP, min_length=1, max_length=260)
+    clip_type: str = Field(default="minimax", min_length=1, max_length=64)
+    clip_device: str = Field(default="default", min_length=1, max_length=64)
+    vae_name: str = Field(default=DEFAULT_IMAGE_VAE, min_length=1, max_length=260)
+    flatten_secondary_rgba: bool = True
+    custom_workflow: dict[str, Any] | None = None
+
+    @field_validator("width", "height")
+    @classmethod
+    def check_multiple_of_8(cls, value: int) -> int:
+        if value % 8 != 0:
+            raise ValueError("图片宽高必须是 8 的倍数（MiniMax H3 推荐 32 的倍数）")
+        return value
+
+
+class ComfyUIVideoParams(BaseModel):
+    """ComfyUI 视频生成调试参数。"""
+
+    base_url: str = ""
+    prompt: str = Field(min_length=1, max_length=6000)
+    wrap_timeline: bool = True
+    soundscape: str = Field(default="None.", max_length=300)
+    non_diegetic_music: str = Field(default="None.", max_length=300)
+    use_same_last_frame: bool = True
+    sample_width: int = Field(default=DEFAULT_VIDEO_SAMPLE_SIZE[0], ge=128, le=4096)
+    sample_height: int = Field(default=DEFAULT_VIDEO_SAMPLE_SIZE[1], ge=128, le=4096)
+    output_width: int = Field(default=1920, ge=128, le=4096)
+    output_height: int = Field(default=1080, ge=128, le=4096)
+    fps: int = Field(default=FPS, ge=1, le=60)
+    duration_seconds: float = Field(default=4.0, ge=0.5, le=20.0)
+    model_frames: int | None = Field(default=None, ge=5, le=512)
+    seed: int = Field(default=49, ge=0, le=2**63 - 1)
+    sampler_name: str = Field(default="lcm", min_length=1, max_length=120)
+    sigmas: str = Field(default=DEFAULT_VIDEO_SIGMAS, min_length=1, max_length=500)
+    upscale_method: str = Field(default="bicubic", min_length=1, max_length=64)
+    crop: str = Field(default="center", min_length=1, max_length=64)
+    resample_strategy: str = Field(default="uniform", min_length=1, max_length=64)
+    unet_name: str = Field(default=DEFAULT_VIDEO_UNET, min_length=1, max_length=260)
+    weight_dtype: str = Field(default="default", min_length=1, max_length=64)
+    lora_name: str = Field(default=DEFAULT_VIDEO_LORA, max_length=260)
+    lora_strength: float = Field(default=1.0, ge=-5.0, le=5.0)
+    clip_name: str = Field(default=CLIP, min_length=1, max_length=260)
+    clip_type: str = Field(default="minimax", min_length=1, max_length=64)
+    clip_device: str = Field(default="default", min_length=1, max_length=64)
+    vae_name: str = Field(default=DEFAULT_VIDEO_VAE, min_length=1, max_length=260)
+    custom_workflow: dict[str, Any] | None = None
+
+    @field_validator("sample_width", "sample_height", "output_width", "output_height")
+    @classmethod
+    def check_even_dimensions(cls, value: int) -> int:
+        if value % 2 != 0:
+            raise ValueError("视频采样和输出宽高必须是偶数")
+        return value
+
+
+class KlingImageParams(BaseModel):
+    """可灵图片生成调试参数。"""
+
+    prompt: str = Field(min_length=1, max_length=6000)
+    auto_format_prompt: bool = True
+    model_name: str = Field(default="kling-v3-omni", min_length=1, max_length=120)
+    resolution: str = Field(default="2k", min_length=1, max_length=32)
+    aspect_ratio: str = Field(default="16:9", min_length=1, max_length=32)
+    n: int = Field(default=1, ge=1, le=9)
+    result_type: str = Field(default="single", min_length=1, max_length=32)
+    flatten_secondary_rgba: bool = True
+    extra_payload: dict[str, Any] | None = None
+
+
+class KlingVideoParams(BaseModel):
+    """可灵图生视频调试参数。"""
+
+    prompt: str = Field(min_length=1, max_length=6000)
+    auto_format_prompt: bool = True
+    model: str = Field(default="kling-3.0", min_length=1, max_length=120)
+    resolution: str = Field(default="1080p", min_length=1, max_length=32)
+    duration: int = Field(default=4, ge=3, le=15)
+    last_frame_mode: Literal["same", "custom", "none"] = "same"
+    multi_shot: bool = False
+    extra_settings: dict[str, Any] | None = None
+
+
+class PresetPromptRequest(BaseModel):
+    """请求生成与线上一致的预设提示词及推荐参数。"""
+
+    provider: DebugProvider
+    media_type: DebugMediaType
+    preset: DebugPreset
+    species: Literal["cat", "dog"] = "cat"
+    background: Literal["cream", "pink", "blue", "lavender"] = "blue"
+    accessory: Literal["none", "bow-tie", "bandana", "glasses", "santa-hat"] = "none"
+    include_decoration_constraint: bool = True
+
+
+def build_preset_prompt(
+    req: PresetPromptRequest,
+    current_settings: dict,
+) -> dict[str, Any]:
+    """根据分支、任务类型与物种装扮参数构造与正式流程一致的提示词和推荐参数。"""
+    species_prompts = current_settings["prompts"][req.species]
+    if req.media_type == "image":
+        if req.preset == "portrait":
+            image_ref = KLING_IMAGE_REFS[0] if req.provider == "kling" else "<Picture 1>"
+            prompt = portrait_prompt(species_prompts["image"], req.species, image_ref=image_ref)
+            recommended: dict[str, Any] = (
+                {"width": PORTRAIT_IMAGE_SIZE[0], "height": PORTRAIT_IMAGE_SIZE[1]}
+                if req.provider == "comfyui"
+                else {"aspect_ratio": "1:1"}
+            )
+            return {
+                "prompt": prompt,
+                "recommended_params": recommended,
+                "secondary_source": None,
+                "preset_label": f"正面照 · {'猫咪' if req.species == 'cat' else '狗狗'}",
+            }
+        # 待机图 (16:9)
+        image_refs = KLING_IMAGE_REFS if req.provider == "kling" else ("<Picture 1>", "<Picture 2>")
+        decoration = {"background": req.background, "accessory": req.accessory}
+        prompt = styled_idle_prompt(species_prompts["image"], decoration, req.species, image_refs=image_refs)
+        recommended = (
+            {"width": current_settings["image_width"], "height": current_settings["image_height"]}
+            if req.provider == "comfyui"
+            else {"aspect_ratio": "16:9"}
+        )
+        return {
+            "prompt": prompt,
+            "recommended_params": recommended,
+            "secondary_source": f"accessory:{req.accessory}" if req.accessory != "none" else None,
+            "preset_label": (
+                f"待机图 · {'猫咪' if req.species == 'cat' else '狗狗'} · "
+                f"{BACKGROUND_NAMES[req.background]} · {ACCESSORY_NAMES[req.accessory]}"
+            ),
+        }
+
+    slot_map = {"idle-video": "idle", "left": "left", "center": "center", "right": "right"}
+    slot_names = {"idle-video": "待机动画", "left": "左侧交互", "center": "中央交互", "right": "右侧交互"}
+    prompt_key = slot_map.get(req.preset, "idle")
+    base = species_prompts[prompt_key]
+    prompt = styled_video_prompt(base) if req.include_decoration_constraint else base
+    recommended = (
+        {"output_width": current_settings["video_width"], "output_height": current_settings["video_height"]}
+        if req.provider == "comfyui"
+        else {}
+    )
+    return {
+        "prompt": prompt,
+        "recommended_params": recommended,
+        "secondary_source": None,
+        "preset_label": f"{slot_names.get(req.preset, req.preset)} · {'猫咪' if req.species == 'cat' else '狗狗'}",
+    }
+
+
+def build_debug_meta(settings: Settings, current_generation_settings: dict) -> dict[str, Any]:
+    """返回调试台初始化所需的默认值、模型建议、端点和预置素材清单。"""
+    comfy_endpoints = [settings.comfyui_base_url]
+    if settings.comfyui_secondary_base_url:
+        comfy_endpoints.append(settings.comfyui_secondary_base_url)
+
+    sample_sources = [
+        {"id": "sample:cat", "label": "示例猫咪原照", "url": "/api/assets/samples/cat/upload"},
+        {"id": "sample:dog", "label": "示例狗狗原照", "url": "/api/assets/samples/dog/upload"},
+    ]
+    if (settings.assets_dir / "default-wallpaper" / "idle.jpg").is_file():
+        sample_sources.append(
+            {"id": "sample:default-idle", "label": "默认狗狗待机图 (16:9)", "url": "/api/assets/default-wallpaper/idle"}
+        )
+
+    accessories = [
+        {
+            "id": key,
+            "label": label,
+            "source": f"accessory:{key}" if key != "none" else None,
+            "thumbnail_url": f"/api/assets/decoration/{key}" if key != "none" else None,
+        }
+        for key, label in ACCESSORY_NAMES.items()
+    ]
+    backgrounds = [
+        {"id": key, "label": BACKGROUND_NAMES[key], "color": color}
+        for key, color in BACKGROUNDS.items()
+    ]
+
+    return {
+        "comfyui": {
+            "default_base_url": settings.comfyui_base_url,
+            "endpoints": comfy_endpoints,
+            "image_defaults": ComfyUIImageParams(
+                base_url=settings.comfyui_base_url,
+                prompt=current_generation_settings["prompts"]["cat"]["image"],
+                width=current_generation_settings["image_width"],
+                height=current_generation_settings["image_height"],
+            ).model_dump(exclude={"custom_workflow"}),
+            "video_defaults": ComfyUIVideoParams(
+                base_url=settings.comfyui_base_url,
+                prompt=current_generation_settings["prompts"]["cat"]["idle"],
+                output_width=current_generation_settings["video_width"],
+                output_height=current_generation_settings["video_height"],
+            ).model_dump(exclude={"custom_workflow"}),
+            "suggested_models": {
+                "image_unets": [DEFAULT_IMAGE_UNET],
+                "video_unets": [DEFAULT_VIDEO_UNET],
+                "loras": [DEFAULT_VIDEO_LORA],
+                "clips": [CLIP],
+                "image_vaes": [DEFAULT_IMAGE_VAE],
+                "video_vaes": [DEFAULT_VIDEO_VAE],
+                "samplers": ["euler", "euler_ancestral", "heun", "dpmpp_2m", "dpmpp_sde", "lcm", "uni_pc"],
+                "schedulers": ["simple", "normal", "karras", "exponential", "sgm_uniform", "beta"],
+                "weight_dtypes": ["default", "fp8_e4m3fn", "fp8_e4m3fn_fast", "fp8_e5m2"],
+                "upscale_methods": ["bicubic", "bilinear", "lanczos", "area", "nearest-exact"],
+                "crops": ["center", "disabled"],
+            },
+        },
+        "kling": {
+            "api_key_configured": bool(settings.kling_api_key),
+            "base_url": settings.kling_base_url,
+            "image_defaults": KlingImageParams(
+                prompt=current_generation_settings["prompts"]["cat"]["image"],
+            ).model_dump(exclude={"extra_payload"}),
+            "video_defaults": KlingVideoParams(
+                prompt=current_generation_settings["prompts"]["cat"]["idle"],
+                model=settings.kling_video_model,
+                resolution=settings.kling_video_resolution,
+                duration=settings.kling_video_duration,
+            ).model_dump(exclude={"extra_settings"}),
+            "suggested_models": {
+                "image_models": ["kling-v3-omni", "kling-image-o1"],
+                "image_resolutions": ["1k", "2k", "4k"],
+                "aspect_ratios": ["16:9", "1:1", "9:16", "4:3", "3:4", "3:2", "2:3", "21:9", "auto"],
+                "result_types": ["single", "series"],
+                "video_models": ["kling-3.0", "kling-4.0"],
+                "video_resolutions": ["720p", "1080p"],
+            },
+        },
+        "samples": sample_sources,
+        "backgrounds": backgrounds,
+        "accessories": accessories,
+        "prompts": current_generation_settings["prompts"],
+        "portrait_size": {"width": PORTRAIT_IMAGE_SIZE[0], "height": PORTRAIT_IMAGE_SIZE[1]},
+    }
+
+
+def _extract_choice_list(node_info: dict, input_name: str) -> list[str]:
+    """从 ComfyUI /object_info 节点定义中提取可选下拉项。"""
+    if not isinstance(node_info, dict):
+        return []
+    inputs = node_info.get("input") or {}
+    for group in ("required", "optional"):
+        spec = (inputs.get(group) or {}).get(input_name)
+        if isinstance(spec, list) and spec:
+            first = spec[0]
+            if isinstance(first, list):
+                return [str(item) for item in first if isinstance(item, (str, int, float))]
+    return []
+
+
+class DebugRunner:
+    """管理独立的 ComfyUI 与可灵调试任务队列、远端通信、文件存储与取消控制。"""
+
+    def __init__(
+        self,
+        settings: Settings,
+        db: DemoDatabase,
+        *,
+        comfyui_client: httpx.AsyncClient | None = None,
+        kling_client: httpx.AsyncClient | None = None,
+    ):
+        self.settings = settings
+        self.db = db
+        self._comfyui_client = comfyui_client or httpx.AsyncClient(timeout=90, trust_env=False)
+        self._kling_client = kling_client or httpx.AsyncClient(timeout=90)
+        self._owns_comfyui_client = comfyui_client is None
+        self._owns_kling_client = kling_client is None
+        self._tasks: dict[str, asyncio.Task] = {}
+
+    async def close(self) -> None:
+        tasks = list(self._tasks.values())
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self._tasks.clear()
+        if self._owns_comfyui_client:
+            await self._comfyui_client.aclose()
+        if self._owns_kling_client:
+            await self._kling_client.aclose()
+
+    def _rel_path(self, path: Path) -> str:
+        return path.resolve().relative_to(self.settings.data_dir.resolve()).as_posix()
+
+    def resolve_data_path(self, stored_path: str) -> Path:
+        base = self.settings.data_dir.resolve()
+        candidate = (base / stored_path).resolve()
+        if candidate != base and base not in candidate.parents:
+            raise FileNotFoundError("非法文件路径")
+        return candidate
+
+    def resolve_source_image(self, session_id: str, source: str) -> Path:
+        """解析参考图引用标识并返回对应的本地只读文件路径。"""
+        if source == "sample:cat":
+            path = self.settings.assets_dir / "samples" / "cat" / "sample-upload.jpg"
+        elif source == "sample:dog":
+            path = self.settings.assets_dir / "samples" / "dog" / "sample-upload.jpg"
+        elif source == "sample:default-idle":
+            path = self.settings.assets_dir / "default-wallpaper" / "idle.jpg"
+        elif source.startswith("accessory:"):
+            key = source.split(":", 1)[1]
+            if key not in ACCESSORY_NAMES or key == "none":
+                raise ValueError(f"未知的配饰标识: {key}")
+            path = self.settings.assets_dir / "decoration" / f"{key}.webp"
+        elif source.startswith("pet-original:"):
+            pet_id = source.split(":", 1)[1]
+            pet = self.db.get_pet(session_id, pet_id)
+            if not pet or not pet.get("original_photo_path"):
+                raise ValueError("所选宠物的原照不存在")
+            path = self.resolve_data_path(pet["original_photo_path"])
+        elif source.startswith("pet-idle:"):
+            version_id = source.split(":", 1)[1]
+            version = self.db.get_version_for_session(session_id, version_id)
+            if not version:
+                raise ValueError("所选宠物待机图版本不存在")
+            path = self.resolve_data_path(version["idle_image_path"])
+        elif source.startswith("debug-output:"):
+            parts = source.split(":")
+            if len(parts) != 3 or not parts[2].isdigit():
+                raise ValueError("无效的调试产出引用格式")
+            run = self.db.get_debug_run(session_id, parts[1])
+            idx = int(parts[2])
+            if not run or idx >= len(run["output_files"]):
+                raise ValueError("引用的调试产出不存在")
+            entry = run["output_files"][idx]
+            if entry.get("kind") != "image":
+                raise ValueError("只能引用图片类型的调试产出作为参考图")
+            path = self.resolve_data_path(entry["rel_path"])
+        elif source.startswith("debug-input:"):
+            parts = source.split(":")
+            if len(parts) != 3 or parts[2] not in {"primary", "secondary"}:
+                raise ValueError("无效的调试输入引用格式")
+            run = self.db.get_debug_run(session_id, parts[1])
+            entry = (run or {}).get("input_files", {}).get(parts[2])
+            if not entry:
+                raise ValueError("引用的调试输入图不存在")
+            path = self.resolve_data_path(entry["rel_path"])
+        else:
+            raise ValueError(f"不支持的参考图来源: {source}")
+
+        if not path.is_file():
+            raise ValueError(f"参考图文件不存在: {source}")
+        return path
+
+    def copy_source_to_run(self, source_path: Path, target_dir: Path, stem: str) -> Path:
+        target_dir.mkdir(parents=True, exist_ok=True)
+        ext = source_path.suffix.lower() or ".png"
+        target = target_dir / f"{stem}{ext}"
+        shutil.copyfile(source_path, target)
+        return target
+
+    async def inspect_comfyui(self, base_url: str) -> dict[str, Any]:
+        """探测 ComfyUI 连通性、GPU 设备及模型/采样器选项。"""
+        endpoint = validate_http_endpoint(base_url or self.settings.comfyui_base_url)
+        try:
+            stats_resp = await self._comfyui_client.get(f"{endpoint}/system_stats", timeout=5)
+            if stats_resp.status_code >= 400:
+                return {"online": False, "endpoint": endpoint, "error": f"ComfyUI 返回 HTTP {stats_resp.status_code}"}
+            stats = stats_resp.json()
+        except (httpx.HTTPError, ValueError) as exc:
+            return {"online": False, "endpoint": endpoint, "error": f"无法连接 ComfyUI：{exc}"}
+
+        node_names = ("UNETLoader", "CLIPLoader", "VAELoader", "LoraLoaderModelOnly", "KSampler")
+
+        async def fetch_node(name: str) -> tuple[str, dict]:
+            try:
+                resp = await self._comfyui_client.get(f"{endpoint}/object_info/{name}", timeout=5)
+                if resp.status_code == 200:
+                    data = resp.json()
+                    if isinstance(data, dict):
+                        return name, data.get(name) or {}
+            except (httpx.HTTPError, ValueError):
+                pass
+            return name, {}
+
+        fetched = dict(await asyncio.gather(*(fetch_node(name) for name in node_names)))
+        devices = [
+            {
+                "name": str(dev.get("name", "")),
+                "type": str(dev.get("type", "")),
+                "vram_total_mb": round(int(dev.get("vram_total", 0)) / (1024 * 1024)),
+                "vram_free_mb": round(int(dev.get("vram_free", 0)) / (1024 * 1024)),
+            }
+            for dev in (stats.get("devices") or [])
+            if isinstance(dev, dict)
+        ]
+        return {
+            "online": True,
+            "endpoint": endpoint,
+            "devices": devices,
+            "models": {
+                "unets": _extract_choice_list(fetched["UNETLoader"], "unet_name"),
+                "weight_dtypes": _extract_choice_list(fetched["UNETLoader"], "weight_dtype"),
+                "clips": _extract_choice_list(fetched["CLIPLoader"], "clip_name"),
+                "clip_types": _extract_choice_list(fetched["CLIPLoader"], "type"),
+                "vaes": _extract_choice_list(fetched["VAELoader"], "vae_name"),
+                "loras": _extract_choice_list(fetched["LoraLoaderModelOnly"], "lora_name"),
+                "samplers": _extract_choice_list(fetched["KSampler"], "sampler_name"),
+                "schedulers": _extract_choice_list(fetched["KSampler"], "scheduler"),
+            },
+        }
+
+    def enqueue(self, run_id: str) -> None:
+        existing = self._tasks.get(run_id)
+        if existing is not None and not existing.done():
+            return
+        task = asyncio.create_task(self._execute_run(run_id))
+        self._tasks[run_id] = task
+
+        def _cleanup(finished: asyncio.Task) -> None:
+            if self._tasks.get(run_id) is finished:
+                self._tasks.pop(run_id)
+
+        task.add_done_callback(_cleanup)
+
+    async def cancel_run(self, session_id: str, run_id: str) -> dict | None:
+        run = self.db.get_debug_run(session_id, run_id)
+        if not run:
+            return None
+        task = self._tasks.get(run_id)
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+        if run["status"] in {"queued", "running"}:
+            if run["provider"] == "comfyui" and run.get("remote_task_id") and run.get("endpoint"):
+                await self._cancel_comfyui_prompt(run["endpoint"], run["remote_task_id"])
+            run = self.db.update_debug_run(
+                run_id, status="cancelled", stage="cancelled", error_message="已手动取消调试任务",
+            )
+        return run
+
+    async def delete_run(self, session_id: str, run_id: str) -> bool:
+        await self.cancel_run(session_id, run_id)
+        deleted = self.db.delete_debug_run(session_id, run_id)
+        if not deleted:
+            return False
+        shutil.rmtree(self.settings.data_dir / "debug_runs" / run_id, ignore_errors=True)
+        return True
+
+    async def _cancel_comfyui_prompt(self, endpoint: str, prompt_id: str) -> None:
+        try:
+            resp = await self._comfyui_client.get(f"{endpoint}/queue", timeout=5)
+            if resp.status_code >= 400:
+                return
+            queue = resp.json()
+            if prompt_id in _queue_prompt_ids(queue.get("queue_pending")):
+                await self._comfyui_client.post(f"{endpoint}/queue", json={"delete": [prompt_id]}, timeout=5)
+            if prompt_id in _queue_prompt_ids(queue.get("queue_running")):
+                await self._comfyui_client.post(f"{endpoint}/interrupt", json={"prompt_id": prompt_id}, timeout=5)
+        except Exception:
+            logger.warning("取消 ComfyUI 调试任务 %s 失败", prompt_id, exc_info=True)
+
+    async def _execute_run(self, run_id: str) -> None:
+        started = time.monotonic()
+        run = self.db.get_debug_run_any(run_id)
+        if not run or run["status"] not in {"queued", "running"}:
+            return
+        output_dir = self.settings.data_dir / "debug_runs" / run_id / "outputs"
+        output_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            self.db.update_debug_run(run_id, status="running", stage="preparing", progress=10)
+            if run["provider"] == "comfyui":
+                outputs = await self._run_comfyui(run, output_dir)
+            else:
+                outputs = await self._run_kling(run, output_dir)
+            elapsed_ms = int((time.monotonic() - started) * 1000)
+            self.db.update_debug_run(
+                run_id,
+                status="ready",
+                stage="ready",
+                progress=100,
+                output_files=outputs,
+                error_message=None,
+                elapsed_ms=elapsed_ms,
+            )
+        except asyncio.CancelledError:
+            elapsed_ms = int((time.monotonic() - started) * 1000)
+            latest = self.db.get_debug_run_any(run_id)
+            if latest and latest["status"] not in {"cancelled", "ready"}:
+                self.db.update_debug_run(
+                    run_id,
+                    status="cancelled",
+                    stage="cancelled",
+                    error_message="已取消调试任务",
+                    elapsed_ms=elapsed_ms,
+                )
+            raise
+        except (ProviderError, AssetValidationError, ValueError) as exc:
+            elapsed_ms = int((time.monotonic() - started) * 1000)
+            self.db.update_debug_run(
+                run_id,
+                status="failed",
+                stage="failed",
+                error_message=str(exc),
+                elapsed_ms=elapsed_ms,
+            )
+        except Exception:
+            logger.exception("调试任务 %s 发生未预期异常", run_id)
+            elapsed_ms = int((time.monotonic() - started) * 1000)
+            self.db.update_debug_run(
+                run_id,
+                status="failed",
+                stage="failed",
+                error_message="调试执行发生内部异常，请查看后端日志",
+                elapsed_ms=elapsed_ms,
+            )
+
+    # ── ComfyUI 执行分支 ──────────────────────────────────────────────────────
+
+    async def _comfy_json(self, method: str, url: str, **kwargs) -> dict:
+        try:
+            resp = await self._comfyui_client.request(method, url, **kwargs)
+            if resp.status_code >= 400:
+                detail = resp.text[:240].strip()
+                raise ProviderError(
+                    f"ComfyUI 接口返回 HTTP {resp.status_code}" + (f"：{detail}" if detail else ""),
+                    resp.status_code >= 500 and method == "GET",
+                )
+            data = resp.json()
+            if not isinstance(data, dict):
+                raise ValueError("响应不是 JSON 对象")
+            return data
+        except (httpx.HTTPError, ValueError) as exc:
+            raise ProviderError(f"无法连接或解析 ComfyUI 响应（{exc}）", method == "GET") from exc
+
+    async def _comfy_upload(self, endpoint: str, path: Path, name: str, *, flatten_rgba: bool = False) -> str:
+        mime = {".png": "image/png", ".webp": "image/webp"}.get(path.suffix.lower(), "image/jpeg")
+        limit = self.settings.comfyui_reference_max_bytes
+        if flatten_rgba:
+            file_obj = await asyncio.to_thread(_flatten_rgba_to_white, path)
+        elif limit and path.stat().st_size > limit:
+            file_obj = await asyncio.to_thread(_compress_reference, path, limit)
+            name = str(Path(name).with_suffix(".jpg"))
+            mime = "image/jpeg"
+        else:
+            file_obj = path.open("rb")
+        with file_obj:
+            uploaded = await self._comfy_json(
+                "POST",
+                f"{endpoint}/upload/image",
+                files={"image": (name, file_obj, mime)},
+                data={"type": "input", "subfolder": "pet_wallpaper_debug", "overwrite": "true"},
+            )
+        returned_name = uploaded.get("name")
+        subfolder = uploaded.get("subfolder") or ""
+        if not isinstance(returned_name, str) or not returned_name:
+            raise ProviderError("ComfyUI 上传图片响应缺少文件名")
+        return f"{subfolder}/{returned_name}" if subfolder else returned_name
+
+    async def _comfy_download(self, endpoint: str, item: dict, target: Path, *, is_video: bool) -> None:
+        limit = 150 * 1024 * 1024 if is_video else 30 * 1024 * 1024
+        tmp = target.with_suffix(".part")
+        try:
+            async with self._comfyui_client.stream(
+                "GET",
+                f"{endpoint}/view",
+                params={
+                    "filename": item["filename"],
+                    "subfolder": item.get("subfolder", ""),
+                    "type": item.get("type", "output"),
+                },
+            ) as resp:
+                resp.raise_for_status()
+                total = 0
+                with tmp.open("wb") as handle:
+                    async for chunk in resp.aiter_bytes():
+                        total += len(chunk)
+                        if total > limit:
+                            raise ProviderError("ComfyUI 调试成品体积超出限制")
+                        handle.write(chunk)
+                if not total:
+                    raise ProviderError("ComfyUI 调试成品为空")
+            tmp.replace(target)
+        except httpx.HTTPError as exc:
+            raise ProviderError(f"下载 ComfyUI 成品失败：{exc}", True) from exc
+        finally:
+            tmp.unlink(missing_ok=True)
+
+    async def _run_comfyui(self, run: dict, output_dir: Path) -> list[dict]:
+        run_id = run["id"]
+        media_type = run["media_type"]
+        raw_params = run["params"]
+        inputs = run["input_files"]
+        primary_entry = inputs.get("primary")
+        if not primary_entry:
+            raise ValueError("缺少主参考图")
+        primary_path = self.resolve_data_path(primary_entry["rel_path"])
+        secondary_entry = inputs.get("secondary")
+        secondary_path = self.resolve_data_path(secondary_entry["rel_path"]) if secondary_entry else None
+
+        if media_type == "image":
+            params = ComfyUIImageParams.model_validate(raw_params)
+            endpoint = validate_http_endpoint(params.base_url or self.settings.comfyui_base_url)
+        else:
+            params = ComfyUIVideoParams.model_validate(raw_params)
+            endpoint = validate_http_endpoint(params.base_url or self.settings.comfyui_base_url)
+
+        self.db.update_debug_run(run_id, stage="uploading", progress=20, endpoint=endpoint)
+        primary_ref = await self._comfy_upload(endpoint, primary_path, f"dbg-{run_id}-primary{primary_path.suffix}")
+        secondary_ref: str | None = None
+        if secondary_path is not None:
+            flatten = params.flatten_secondary_rgba if isinstance(params, ComfyUIImageParams) else False
+            secondary_ref = await self._comfy_upload(
+                endpoint, secondary_path, f"dbg-{run_id}-secondary{secondary_path.suffix}", flatten_rgba=flatten
+            )
+
+        prefix = f"pet_wallpaper_debug/{run_id}/{media_type}"
+        if params.custom_workflow:
+            placeholder_map = {"{{PRIMARY_IMAGE}}": primary_ref, "{{SECONDARY_IMAGE}}": secondary_ref or primary_ref}
+            graph = _replace_placeholders(copy.deepcopy(params.custom_workflow), placeholder_map)
+        elif isinstance(params, ComfyUIImageParams):
+            graph = image_workflow(
+                primary_ref,
+                params.prompt,
+                (params.width, params.height),
+                params.seed,
+                prefix,
+                accessory_reference=secondary_ref,
+                unet_name=params.unet_name,
+                weight_dtype=params.weight_dtype,
+                clip_name=params.clip_name,
+                clip_type=params.clip_type,
+                clip_device=params.clip_device,
+                vae_name=params.vae_name,
+                steps=params.steps,
+                cfg=params.cfg,
+                sampler_name=params.sampler_name,
+                scheduler=params.scheduler,
+                denoise=params.denoise,
+                auto_prefix_prompt=params.auto_prefix_prompt,
+            )
+        else:
+            last_ref = None
+            if not params.use_same_last_frame:
+                if secondary_ref is None:
+                    raise ValueError("已取消「首尾共用同一参考图」，请上传或选择尾帧参考图")
+                last_ref = secondary_ref
+            graph = video_workflow(
+                primary_ref,
+                params.prompt,
+                (params.output_width, params.output_height),
+                params.seed,
+                prefix,
+                last_frame_reference=last_ref,
+                sample_size=(params.sample_width, params.sample_height),
+                fps=params.fps,
+                duration_seconds=params.duration_seconds,
+                model_frames=params.model_frames,
+                unet_name=params.unet_name,
+                weight_dtype=params.weight_dtype,
+                lora_name=params.lora_name.strip() or None,
+                lora_strength=params.lora_strength,
+                clip_name=params.clip_name,
+                clip_type=params.clip_type,
+                clip_device=params.clip_device,
+                vae_name=params.vae_name,
+                sampler_name=params.sampler_name,
+                sigmas=params.sigmas,
+                upscale_method=params.upscale_method,
+                crop=params.crop,
+                resample_strategy=params.resample_strategy,
+                wrap_timeline=params.wrap_timeline,
+                soundscape=params.soundscape,
+                non_diegetic_music=params.non_diegetic_music,
+            )
+
+        task_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"pet-wallpaper-debug/{run_id}"))
+        self.db.update_debug_run(
+            run_id,
+            stage="submitting",
+            progress=35,
+            remote_task_id=task_id,
+            request_payload={"endpoint": endpoint, "prompt_id": task_id, "workflow": graph},
+        )
+        queued = await self._comfy_json("POST", f"{endpoint}/prompt", json={"prompt": graph, "prompt_id": task_id})
+        returned_id = queued.get("prompt_id")
+        if not isinstance(returned_id, str) or not returned_id:
+            raise ProviderError("ComfyUI 提交调试任务后未返回 prompt_id")
+        self.db.update_debug_run(run_id, stage="polling", progress=50, remote_task_id=returned_id)
+
+        deadline = time.monotonic() + self.settings.comfyui_task_timeout
+        errors = 0
+        is_video = media_type == "video"
+        while time.monotonic() < deadline:
+            try:
+                history = await self._comfy_json("GET", f"{endpoint}/history/{quote(returned_id, safe='')}")
+                task = history.get(returned_id)
+                if task:
+                    status = task.get("status") or {}
+                    if status.get("status_str") == "error":
+                        messages = status.get("messages") or []
+                        detail = ""
+                        for entry in messages:
+                            if isinstance(entry, list) and len(entry) >= 2 and entry[0] == "execution_error":
+                                err_info = entry[1] if isinstance(entry[1], dict) else {}
+                                detail = str(err_info.get("exception_message") or "")[:200]
+                                break
+                        raise ProviderError(
+                            f"ComfyUI 工作流执行失败（{returned_id}）" + (f"：{detail}" if detail else "")
+                        )
+                    outputs_map = task.get("outputs") or {}
+                    candidate_nodes = (
+                        [outputs_map[OUTPUT_NODE]]
+                        if OUTPUT_NODE in outputs_map
+                        else list(outputs_map.values())
+                    )
+                    matched: list[dict] = []
+                    for node_out in candidate_nodes:
+                        if not isinstance(node_out, dict):
+                            continue
+                        for key in ("videos", "images", "gifs"):
+                            for item in node_out.get(key) or []:
+                                if not isinstance(item, dict) or item.get("type") != "output":
+                                    continue
+                                fname = str(item.get("filename", "")).lower()
+                                if is_video and fname.endswith(".mp4"):
+                                    matched.append(item)
+                                elif not is_video and Path(fname).suffix in IMAGE_EXTENSIONS:
+                                    matched.append(item)
+                    if matched:
+                        self.db.update_debug_run(run_id, stage="downloading", progress=88)
+                        results: list[dict] = []
+                        for idx, item in enumerate(matched):
+                            suffix = Path(str(item["filename"])).suffix.lower() or (".mp4" if is_video else ".png")
+                            target = output_dir / f"output-{idx}{suffix}"
+                            await self._comfy_download(endpoint, item, target, is_video=is_video)
+                            meta = await asyncio.to_thread(
+                                inspect_video if is_video else _inspect_debug_image, target
+                            )
+                            results.append({
+                                "kind": "video" if is_video else "image",
+                                "filename": target.name,
+                                "rel_path": self._rel_path(target),
+                                "remote_filename": item.get("filename"),
+                                **meta,
+                            })
+                        return results
+                    if status.get("completed"):
+                        raise ProviderError("ComfyUI 已完成任务，但未产出匹配格式的文件")
+                errors = 0
+            except ProviderError as exc:
+                errors += 1
+                if not exc.resumable or errors >= 5:
+                    raise
+            await asyncio.sleep(self.settings.comfyui_poll_seconds)
+        raise ProviderError(f"等待 ComfyUI 调试任务超时（{returned_id}）")
+
+    # ── 可灵（Kling）执行分支 ─────────────────────────────────────────────────
+
+    def _safe_kling_message(self, value: object) -> str:
+        text = str(value)
+        if self.settings.kling_api_key:
+            text = text.replace(self.settings.kling_api_key, "[已隐藏]")
+        return re.sub(r"https?://\S+", "[远端链接]", text)[:240]
+
+    async def _kling_request(self, method: str, path: str, **kwargs) -> dict:
+        if not self.settings.kling_api_key:
+            raise ProviderError("未配置 KLING_API_KEY，无法调用可灵调试接口")
+        try:
+            resp = await self._kling_client.request(
+                method,
+                self.settings.kling_base_url + path,
+                headers={"Authorization": f"Bearer {self.settings.kling_api_key}"},
+                **kwargs,
+            )
+        except httpx.HTTPError as exc:
+            raise ProviderError(f"连接可灵接口失败：{self._safe_kling_message(exc)}", method == "GET") from exc
+
+        if resp.status_code >= 500 or resp.status_code == 408:
+            raise ProviderError(f"可灵服务暂不可用（HTTP {resp.status_code}）", method == "GET")
+        if resp.status_code >= 400:
+            body_preview = self._safe_kling_message(resp.text)
+            raise ProviderError(f"可灵拒绝请求（HTTP {resp.status_code}）：{body_preview}")
+
+        try:
+            payload = resp.json()
+            if not isinstance(payload, dict) or "code" not in payload:
+                raise ValueError("响应格式无效")
+        except ValueError as exc:
+            raise ProviderError("可灵响应无法解析", method == "GET") from exc
+
+        if str(payload.get("code")) != "0":
+            raise ProviderError(
+                f"可灵返回错误 {payload.get('code')}：{self._safe_kling_message(payload.get('message', '请求失败'))}",
+                method == "GET",
+            )
+        return payload
+
+    async def _kling_download(self, kind: Literal["image", "video"], url: str, target_stem: Path) -> Path:
+        parsed = urlparse(url)
+        if parsed.scheme != "https" or not parsed.hostname or parsed.username:
+            raise ProviderError("可灵返回的下载地址格式不合法")
+        limit = 100 * 1024 * 1024 if kind == "video" else 20 * 1024 * 1024
+        tmp = target_stem.with_suffix(".part")
+        try:
+            async with self._kling_client.stream("GET", url, follow_redirects=True, timeout=120) as resp:
+                resp.raise_for_status()
+                total = 0
+                with tmp.open("wb") as handle:
+                    async for chunk in resp.aiter_bytes():
+                        total += len(chunk)
+                        if total > limit:
+                            raise ProviderError("下载可灵成品体积超出限制")
+                        handle.write(chunk)
+            if kind == "video":
+                with tmp.open("rb") as handle:
+                    header = handle.read(32)
+                if len(header) < 12 or header[4:8] != b"ftyp":
+                    raise ProviderError("下载的可灵视频不是有效 MP4")
+                final_path = target_stem.with_suffix(".mp4")
+            else:
+                with Image.open(tmp) as img:
+                    img.verify()
+                    fmt = (img.format or "").upper()
+                if fmt not in {"JPEG", "PNG", "WEBP"}:
+                    raise ProviderError("下载的可灵图片格式不受支持")
+                ext = {"JPEG": ".jpg", "PNG": ".png", "WEBP": ".webp"}[fmt]
+                final_path = target_stem.with_suffix(ext)
+            tmp.replace(final_path)
+            return final_path
+        except httpx.HTTPError as exc:
+            raise ProviderError(f"下载可灵成品失败：{self._safe_kling_message(exc)}", True) from exc
+        finally:
+            tmp.unlink(missing_ok=True)
+
+    async def _run_kling(self, run: dict, output_dir: Path) -> list[dict]:
+        run_id = run["id"]
+        media_type = run["media_type"]
+        inputs = run["input_files"]
+        primary_entry = inputs.get("primary")
+        if not primary_entry:
+            raise ValueError("缺少主参考图")
+        primary_path = self.resolve_data_path(primary_entry["rel_path"])
+        secondary_entry = inputs.get("secondary")
+        secondary_path = self.resolve_data_path(secondary_entry["rel_path"]) if secondary_entry else None
+
+        if media_type == "image":
+            params = KlingImageParams.model_validate(run["params"])
+            final_prompt = (
+                format_kling_image_prompt(params.prompt, has_accessory=bool(secondary_path))
+                if params.auto_format_prompt
+                else params.prompt.strip()
+            )
+            images = [{"image": await asyncio.to_thread(_encode_kling_image, primary_path)}]
+            if secondary_path is not None:
+                images.append({
+                    "image": await asyncio.to_thread(
+                        _encode_kling_image, secondary_path, flatten_rgba=params.flatten_secondary_rgba
+                    )
+                })
+            payload: dict[str, Any] = {
+                "model_name": params.model_name,
+                "prompt": final_prompt,
+                "resolution": params.resolution,
+                "aspect_ratio": params.aspect_ratio,
+                "n": params.n,
+                "external_task_id": f"dbg-{run_id}",
+                "image_list": images,
+                "result_type": params.result_type,
+            }
+            if params.extra_payload:
+                payload.update(params.extra_payload)
+
+            path = "/v1/images/omni-image"
+            self.db.update_debug_run(
+                run_id,
+                stage="submitting",
+                progress=25,
+                endpoint=self.settings.kling_base_url + path,
+                request_payload={"method": "POST", "path": path, "body": _sanitize_for_storage(payload)},
+            )
+            submitted = await self._kling_request("POST", path, json=payload)
+            task_id = (submitted.get("data") or {}).get("task_id")
+            if not task_id:
+                raise ProviderError("可灵图片接口响应缺少 task_id")
+            task_id = str(task_id)
+            self.db.update_debug_run(run_id, stage="polling", progress=45, remote_task_id=task_id)
+
+            deadline = time.monotonic() + self.settings.kling_task_timeout
+            errors = 0
+            while time.monotonic() < deadline:
+                try:
+                    polled = await self._kling_request("GET", f"/v1/images/omni-image/{quote(task_id, safe='')}")
+                    task = polled.get("data")
+                    if not isinstance(task, dict):
+                        raise ProviderError("可灵图片查询结构异常", True)
+                    state = str(task.get("task_status") or "")
+                    msg = self._safe_kling_message(task.get("task_status_msg", ""))
+                    if state in {"succeed", "succeeded"}:
+                        image_items = (task.get("task_result") or {}).get("images") or []
+                        urls = [str(item["url"]) for item in image_items if isinstance(item, dict) and item.get("url")]
+                        if not urls:
+                            raise ProviderError("可灵图片任务已完成，但下载地址为空", True)
+                        self.db.update_debug_run(run_id, stage="downloading", progress=85)
+                        results: list[dict] = []
+                        for idx, url in enumerate(urls):
+                            local_path = await self._kling_download("image", url, output_dir / f"output-{idx}")
+                            meta = await asyncio.to_thread(_inspect_debug_image, local_path)
+                            results.append({
+                                "kind": "image",
+                                "filename": local_path.name,
+                                "rel_path": self._rel_path(local_path),
+                                **meta,
+                            })
+                        return results
+                    if state == "failed":
+                        raise ProviderError(msg or "可灵图片生成失败")
+                    if state not in {"submitted", "processing"}:
+                        raise ProviderError(f"可灵返回未知任务状态: {state}", True)
+                    errors = 0
+                except ProviderError as exc:
+                    errors += 1
+                    if not exc.resumable or errors >= 5:
+                        raise
+                await asyncio.sleep(self.settings.kling_poll_seconds)
+            raise ProviderError("等待可灵图片生成超时")
+
+        # Kling 视频生成
+        params_v = KlingVideoParams.model_validate(run["params"])
+        final_prompt = (
+            format_kling_video_prompt(params_v.prompt, model=params_v.model)
+            if params_v.auto_format_prompt
+            else params_v.prompt.strip()
+        )
+        encoded_first = await asyncio.to_thread(_encode_kling_image, primary_path)
+        first_frame: dict[str, Any] = {"type": "first_frame", "url": encoded_first}
+        contents: list[dict[str, Any]] = [{"type": "prompt", "text": final_prompt}, first_frame]
+        if params_v.last_frame_mode == "same":
+            last_frame: dict[str, Any] = {"type": "last_frame", "url": encoded_first}
+            if params_v.model == "kling-4.0":
+                first_frame["id"] = "start"
+                last_frame["id"] = "end"
+            contents.append(last_frame)
+        elif params_v.last_frame_mode == "custom":
+            if secondary_path is None:
+                raise ValueError("已选择自定义尾帧模式，请上传或选择尾帧参考图")
+            encoded_last = await asyncio.to_thread(_encode_kling_image, secondary_path)
+            last_frame = {"type": "last_frame", "url": encoded_last}
+            if params_v.model == "kling-4.0":
+                first_frame["id"] = "start"
+                last_frame["id"] = "end"
+            contents.append(last_frame)
+        elif params_v.model == "kling-4.0":
+            first_frame["id"] = "start"
+
+        video_settings: dict[str, Any] = {"duration": params_v.duration, "resolution": params_v.resolution}
+        if params_v.model != "kling-4.0":
+            video_settings["multi_shot"] = params_v.multi_shot
+        if params_v.extra_settings:
+            video_settings.update(params_v.extra_settings)
+
+        body = {"contents": contents, "settings": video_settings}
+        path = f"/image-to-video/{quote(params_v.model, safe='')}"
+        self.db.update_debug_run(
+            run_id,
+            stage="submitting",
+            progress=25,
+            endpoint=self.settings.kling_base_url + path,
+            request_payload={"method": "POST", "path": path, "body": _sanitize_for_storage(body)},
+        )
+        submitted = await self._kling_request("POST", path, json=body)
+        task_id = (submitted.get("data") or {}).get("id")
+        if not task_id:
+            raise ProviderError("可灵视频接口响应缺少任务 ID")
+        task_id = str(task_id)
+        self.db.update_debug_run(run_id, stage="polling", progress=45, remote_task_id=task_id)
+
+        deadline = time.monotonic() + self.settings.kling_task_timeout
+        errors = 0
+        while time.monotonic() < deadline:
+            try:
+                polled = await self._kling_request("GET", "/tasks", params={"task_ids": task_id})
+                data = polled.get("data")
+                if not isinstance(data, list):
+                    raise ProviderError("可灵视频查询结构异常", True)
+                task = next((item for item in data if str(item.get("id")) == task_id), None)
+                if not task:
+                    raise ProviderError("未在可灵查询到该视频任务", True)
+                state = str(task.get("status") or "")
+                msg = self._safe_kling_message(task.get("message", ""))
+                if state in {"succeed", "succeeded"}:
+                    outputs = task.get("outputs") or []
+                    urls = [
+                        str(item["url"])
+                        for item in outputs
+                        if isinstance(item, dict) and item.get("type") == "video" and item.get("url")
+                    ]
+                    if not urls:
+                        raise ProviderError("可灵视频任务已完成，但下载地址为空", True)
+                    self.db.update_debug_run(run_id, stage="downloading", progress=85)
+                    results = []
+                    for idx, url in enumerate(urls):
+                        local_path = await self._kling_download("video", url, output_dir / f"output-{idx}")
+                        meta = await asyncio.to_thread(inspect_video, local_path)
+                        results.append({
+                            "kind": "video",
+                            "filename": local_path.name,
+                            "rel_path": self._rel_path(local_path),
+                            **meta,
+                        })
+                    return results
+                if state == "failed":
+                    raise ProviderError(msg or "可灵视频生成失败")
+                if state not in {"submitted", "processing"}:
+                    raise ProviderError(f"可灵返回未知视频状态: {state}", True)
+                errors = 0
+            except ProviderError as exc:
+                errors += 1
+                if not exc.resumable or errors >= 5:
+                    raise
+            await asyncio.sleep(self.settings.kling_poll_seconds)
+        raise ProviderError("等待可灵视频生成超时")

@@ -2,7 +2,12 @@
 import { computed } from "vue";
 import { hotzoneLabel } from "@/lib/hotzone";
 import { playerState } from "@/stores/playerStore";
-import { type CutoutStrategy, type MockPreset, systemState } from "@/stores/systemStore";
+import { type CutoutStrategy, type MockPreset, setRoute, systemState } from "@/stores/systemStore";
+
+function openDebugStudio() {
+  systemState.drawerOpen = false;
+  setRoute("debug");
+}
 
 const mockEnabled = computed(() => Boolean(systemState.config?.mock_controls_enabled));
 
@@ -85,6 +90,18 @@ const cutoutOptions: Array<{ value: CutoutStrategy; label: string }> = [
         />
         <span>下次切换宠物模拟资源加载失败</span>
       </label>
+    </section>
+
+    <section class="drawer-section">
+      <h4>开发与模型调试</h4>
+      <button
+        class="btn btn-soft btn-sm"
+        type="button"
+        data-testid="open-debug-from-drawer"
+        @click="openDebugStudio"
+      >
+        打开 ComfyUI / 可灵生成调试台
+      </button>
     </section>
 
     <section v-if="playerState.currentAssets" class="drawer-section">

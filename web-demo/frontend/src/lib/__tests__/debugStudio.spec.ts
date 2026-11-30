@@ -1,0 +1,275 @@
+// 文件用途：验证生成调试台页面的解锁、ComfyUI/可灵分支切换、预设填充、参数修改提交及图转视频复用流程。
+import { flushPromises, mount } from "@vue/test-utils";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import DebugStudioView from "@/views/DebugStudioView.vue";
+import { resetSystemState, systemState } from "@/stores/systemStore";
+
+const mockMeta = {
+  comfyui: {
+    default_base_url: "http://127.0.0.1:18188",
+    endpoints: ["http://127.0.0.1:18188"],
+    image_defaults: {
+      base_url: "http://127.0.0.1:18188",
+      prompt: "默认 ComfyUI 生图提示词",
+      auto_prefix_prompt: true,
+      width: 2560,
+      height: 1440,
+      seed: 49,
+      steps: 6,
+      cfg: 1,
+      sampler_name: "euler",
+      scheduler: "simple",
+      denoise: 1,
+      unet_name: "minimax_h3_image_pruned_int8_convrot.safetensors",
+      weight_dtype: "default",
+      clip_name: "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+      clip_type: "minimax",
+      clip_device: "default",
+      vae_name: "minimax_h3_image_vae_fp16.safetensors",
+      flatten_secondary_rgba: true,
+    },
+    video_defaults: {
+      base_url: "http://127.0.0.1:18188",
+      prompt: "默认 ComfyUI 视频提示词",
+      wrap_timeline: true,
+      soundscape: "None.",
+      non_diegetic_music: "None.",
+      use_same_last_frame: true,
+      sample_width: 1344,
+      sample_height: 768,
+      output_width: 1920,
+      output_height: 1080,
+      fps: 24,
+      duration_seconds: 4,
+      model_frames: null,
+      seed: 49,
+      sampler_name: "lcm",
+      sigmas: "1.0, 0.5, 0.0",
+      upscale_method: "bicubic",
+      crop: "center",
+      resample_strategy: "uniform",
+      unet_name: "minimax_h3_fl2va_pruned_fp8_scaled.safetensors",
+      weight_dtype: "default",
+      lora_name: "pika_h3_flex_fl2va_v1_bf16.safetensors",
+      lora_strength: 1,
+      clip_name: "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+      clip_type: "minimax",
+      clip_device: "default",
+      vae_name: "minimax_h3_video_vae_fp16.safetensors",
+    },
+    suggested_models: {
+      image_unets: ["minimax_h3_image_pruned_int8_convrot.safetensors"],
+      video_unets: ["minimax_h3_fl2va_pruned_fp8_scaled.safetensors"],
+      loras: ["pika_h3_flex_fl2va_v1_bf16.safetensors"],
+      clips: ["qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors"],
+      image_vaes: ["minimax_h3_image_vae_fp16.safetensors"],
+      video_vaes: ["minimax_h3_video_vae_fp16.safetensors"],
+      samplers: ["euler", "lcm"],
+      schedulers: ["simple", "karras"],
+      weight_dtypes: ["default"],
+      upscale_methods: ["bicubic"],
+      crops: ["center", "disabled"],
+    },
+  },
+  kling: {
+    api_key_configured: true,
+    base_url: "https://api-beijing.klingai.com",
+    image_defaults: {
+      prompt: "默认可灵生图提示词",
+      auto_format_prompt: true,
+      model_name: "kling-v3-omni",
+      resolution: "2k",
+      aspect_ratio: "16:9",
+      n: 1,
+      result_type: "single",
+      flatten_secondary_rgba: true,
+    },
+    video_defaults: {
+      prompt: "默认可灵视频提示词",
+      auto_format_prompt: true,
+      model: "kling-3.0",
+      resolution: "1080p",
+      duration: 4,
+      last_frame_mode: "same",
+      multi_shot: false,
+    },
+    suggested_models: {
+      image_models: ["kling-v3-omni"],
+      image_resolutions: ["1k", "2k", "4k"],
+      aspect_ratios: ["16:9", "1:1"],
+      result_types: ["single", "series"],
+      video_models: ["kling-3.0", "kling-4.0"],
+      video_resolutions: ["720p", "1080p"],
+    },
+  },
+  samples: [
+    { id: "sample:cat", label: "示例猫咪原照", url: "/api/assets/samples/cat/upload" },
+    { id: "sample:dog", label: "示例狗狗原照", url: "/api/assets/samples/dog/upload" },
+  ],
+  backgrounds: [{ id: "blue", label: "浅蓝色", color: "#A3CEF7" }],
+  accessories: [
+    { id: "none", label: "无配饰", source: null, thumbnail_url: null },
+    { id: "bow-tie", label: "蝴蝶结", source: "accessory:bow-tie", thumbnail_url: "/api/assets/decoration/bow-tie" },
+  ],
+  prompts: {
+    cat: { image: "cat img", idle: "cat idle", left: "cat left", center: "cat center", right: "cat right" },
+    dog: { image: "dog img", idle: "dog idle", left: "dog left", center: "dog center", right: "dog right" },
+  },
+  portrait_size: { width: 1024, height: 1024 },
+};
+
+describe("DebugStudioView", () => {
+  beforeEach(() => {
+    resetSystemState();
+    vi.restoreAllMocks();
+  });
+
+  it("解锁后支持套用预设、修改 ComfyUI/可灵参数提交，并一键将产出图设为视频首帧", async () => {
+    const submittedForms: Array<{ provider: string; mediaType: string; params: Record<string, unknown>; primarySource: string | null }> = [];
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/api/settings/unlock") {
+        return new Response(JSON.stringify({ token: "tok-123", settings: {} }), { status: 200 });
+      }
+      if (url === "/api/debug/meta") {
+        return new Response(JSON.stringify(mockMeta), { status: 200 });
+      }
+      if (url === "/api/debug/runs" && (!init?.method || init.method === "GET")) {
+        return new Response(JSON.stringify({ runs: [] }), { status: 200 });
+      }
+      if (url.startsWith("/api/debug/comfyui/info")) {
+        return new Response(JSON.stringify({ online: true, endpoint: "http://127.0.0.1:18188", devices: [{ name: "RTX 5090", type: "cuda", vram_total_mb: 32768, vram_free_mb: 28000 }], models: { unets: [], weight_dtypes: [], clips: [], clip_types: [], vaes: [], loras: [], samplers: [], schedulers: [] } }), { status: 200 });
+      }
+      if (url === "/api/debug/preset-prompt") {
+        return new Response(
+          JSON.stringify({
+            prompt: "<Picture 1> 正面照预设提示词",
+            recommended_params: { width: 1024, height: 1024 },
+            secondary_source: null,
+            preset_label: "正面照 · 猫咪",
+          }),
+          { status: 200 },
+        );
+      }
+      if (url === "/api/debug/runs" && init?.method === "POST") {
+        const form = init.body as FormData;
+        const providerVal = String(form.get("provider"));
+        const mediaVal = String(form.get("media_type"));
+        const paramsObj = JSON.parse(String(form.get("params_json")));
+        submittedForms.push({
+          provider: providerVal,
+          mediaType: mediaVal,
+          params: paramsObj,
+          primarySource: form.get("primary_source") ? String(form.get("primary_source")) : null,
+        });
+        return new Response(
+          JSON.stringify({
+            run: {
+              id: `run-${submittedForms.length}`,
+              provider: providerVal,
+              media_type: mediaVal,
+              preset_label: String(form.get("preset_label") || ""),
+              status: "ready",
+              stage: "ready",
+              progress: 100,
+              endpoint: "http://127.0.0.1:18188",
+              remote_task_id: "remote-1",
+              params: paramsObj,
+              request_payload: { mock: true },
+              inputs: {
+                primary: {
+                  filename: "primary.jpg",
+                  label: "sample:cat",
+                  url: "/api/debug/media/run-1/inputs/primary.jpg",
+                  source_ref: "debug-input:run-1:primary",
+                },
+              },
+              outputs:
+                mediaVal === "image"
+                  ? [
+                      {
+                        kind: "image",
+                        filename: "output-0.png",
+                        url: "/api/debug/media/run-1/outputs/output-0.png",
+                        source_ref: "debug-output:run-1:0",
+                        format: "png",
+                        mime: "image/png",
+                        width: 1024,
+                        height: 1024,
+                        size_bytes: 123456,
+                      },
+                    ]
+                  : [
+                      {
+                        kind: "video",
+                        filename: "output-0.mp4",
+                        url: "/api/debug/media/run-2/outputs/output-0.mp4",
+                        format: "mp4",
+                        mime: "video/mp4",
+                        width: 1920,
+                        height: 1080,
+                        fps: 24,
+                        duration: 4,
+                        aspect_ratio: "16:9",
+                        size_bytes: 456789,
+                      },
+                    ],
+              error_message: null,
+              elapsed_ms: 1200,
+              created_at: "2026-11-30T00:00:00Z",
+              updated_at: "2026-11-30T00:00:01Z",
+            },
+          }),
+          { status: 202 },
+        );
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const wrapper = mount(DebugStudioView);
+    expect(wrapper.find('[data-testid="debug-password-input"]').exists()).toBe(true);
+
+    // 1. 输入密码解锁
+    await wrapper.find('[data-testid="debug-password-input"]').setValue("pw");
+    await wrapper.find("form.lock-form").trigger("submit");
+    await flushPromises();
+    expect(systemState.settingsToken).toBe("tok-123");
+    expect(wrapper.find('[data-testid="debug-prompt-textarea"]').exists()).toBe(true);
+
+    // 2. 套用正面照预设并修改模型和 Steps，然后提交 ComfyUI 生图
+    await wrapper.find('[data-testid="preset-portrait"]').trigger("click");
+    await wrapper.find('[data-testid="apply-preset-btn"]').trigger("click");
+    await flushPromises();
+    expect((wrapper.find('[data-testid="debug-prompt-textarea"]').element as HTMLTextAreaElement).value).toContain("正面照预设提示词");
+
+    await wrapper.find('[data-testid="comfy-img-unet"]').setValue("my_custom_unet.safetensors");
+    await wrapper.find('[data-testid="comfy-img-steps"]').setValue("10");
+    await wrapper.find("form.form-panel").trigger("submit");
+    await flushPromises();
+
+    expect(submittedForms).toHaveLength(1);
+    expect(submittedForms[0].provider).toBe("comfyui");
+    expect(submittedForms[0].mediaType).toBe("image");
+    expect(submittedForms[0].params.unet_name).toBe("my_custom_unet.safetensors");
+    expect(submittedForms[0].params.steps).toBe(10);
+
+    // 3. 将刚生成的图片一键设为视频首帧，切到可灵分支修改模型为 kling-4.0 与时长 6s 并提交
+    await wrapper.find('[data-testid="use-as-video-first"]').trigger("click");
+    await wrapper.find('[data-testid="debug-provider-kling"]').trigger("click");
+    await wrapper.find('[data-testid="kling-vid-model"]').setValue("kling-4.0");
+    await wrapper.find('[data-testid="kling-vid-duration"]').setValue("6");
+    await wrapper.find("form.form-panel").trigger("submit");
+    await flushPromises();
+
+    expect(submittedForms).toHaveLength(2);
+    expect(submittedForms[1].provider).toBe("kling");
+    expect(submittedForms[1].mediaType).toBe("video");
+    expect(submittedForms[1].primarySource).toBe("debug-output:run-1:0");
+    expect(submittedForms[1].params.model).toBe("kling-4.0");
+    expect(submittedForms[1].params.duration).toBe(6);
+
+    wrapper.unmount();
+  });
+});

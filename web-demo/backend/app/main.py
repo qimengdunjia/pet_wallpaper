@@ -21,6 +21,20 @@ from pydantic import BaseModel, Field, StringConstraints, ValidationError
 
 from .config import Settings
 from .db import DemoDatabase, GenerationKeyConflict
+from .debug_runner import (
+    ComfyUIImageParams,
+    ComfyUIVideoParams,
+    DebugMediaType,
+    DebugProvider,
+    DebugRunner,
+    KlingImageParams,
+    KlingVideoParams,
+    PresetPromptRequest,
+    build_debug_meta,
+    build_preset_prompt,
+    save_uploaded_debug_image,
+    validate_http_endpoint,
+)
 from .decoration import BACKGROUNDS, THUMBNAILS, Accessory, Background, Decoration, compose_decoration
 from .generation_settings import GenerationSettings, SettingsAccess, SettingsLogin, default_generation_settings
 from .media import PhotoValidationError, inspect_image, inspect_video, normalize_photo
@@ -253,19 +267,70 @@ def _build_default_wallpaper(assets_dir: Path, manifest: dict) -> dict | None:
     }
 
 
+def serialize_debug_run(run: dict, session_id: str = "default") -> dict:
+    """将数据库中的调试任务转换为前端可消费的结构，隐藏内部路径并补充媒体链接与复用标识。"""
+    run_id = run["id"]
+    suffix = _session_suffix(session_id)
+    inputs: dict[str, dict] = {}
+    for slot, entry in (run.get("input_files") or {}).items():
+        if not isinstance(entry, dict) or not entry.get("filename"):
+            continue
+        cleaned = {k: v for k, v in entry.items() if k != "rel_path"}
+        cleaned["url"] = f"/api/debug/media/{run_id}/inputs/{entry['filename']}{suffix}"
+        cleaned["source_ref"] = f"debug-input:{run_id}:{slot}"
+        inputs[slot] = cleaned
+
+    outputs: list[dict] = []
+    for idx, entry in enumerate(run.get("output_files") or []):
+        if not isinstance(entry, dict) or not entry.get("filename"):
+            continue
+        cleaned = {k: v for k, v in entry.items() if k != "rel_path"}
+        cleaned["url"] = f"/api/debug/media/{run_id}/outputs/{entry['filename']}{suffix}"
+        if cleaned.get("kind") == "image":
+            cleaned["source_ref"] = f"debug-output:{run_id}:{idx}"
+        outputs.append(cleaned)
+
+    return {
+        "id": run_id,
+        "provider": run["provider"],
+        "media_type": run["media_type"],
+        "preset_label": run["preset_label"],
+        "status": run["status"],
+        "stage": run["stage"],
+        "progress": run["progress"],
+        "endpoint": run["endpoint"],
+        "remote_task_id": run["remote_task_id"],
+        "params": run["params"],
+        "request_payload": run["request_payload"],
+        "inputs": inputs,
+        "outputs": outputs,
+        "error_message": run["error_message"],
+        "elapsed_ms": run["elapsed_ms"],
+        "created_at": run["created_at"],
+        "updated_at": run["updated_at"],
+    }
+
+
 def create_app(
     settings: Settings | None = None,
     provider: BaseGenerationProvider | None = None,
+    debug_runner: DebugRunner | None = None,
 ) -> FastAPI:
-    """构造独立 FastAPI 实例；支持注入自定义配置与测试供应商。"""
+    """构造独立 FastAPI 实例；支持注入自定义配置、测试供应商与调试执行器。"""
     config = settings or Settings.from_env()
     db = DemoDatabase(config.data_dir / "demo.sqlite3")
     worker = GenerationWorker(config, db, provider)
+    runner = debug_runner or DebugRunner(config, db)
     settings_access = SettingsAccess(config.data_dir, config.settings_password)
     initial_generation = default_generation_settings(config.provider)
 
     def generation_settings() -> dict:
         return db.get_generation_settings() or initial_generation
+
+    def require_settings_token(authorization: str = "", query_token: str = "") -> None:
+        header_val = authorization or (f"Bearer {query_token}" if query_token else "")
+        if not settings_access.allows(header_val):
+            raise HTTPException(401, "请先输入设置密码解锁调试台")
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -273,6 +338,7 @@ def create_app(
         try:
             yield
         finally:
+            await runner.close()
             await worker.close()
             db.close()
 
@@ -280,6 +346,7 @@ def create_app(
     app.state.settings = config
     app.state.db = db
     app.state.worker = worker
+    app.state.debug_runner = runner
 
     @app.middleware("http")
     async def demo_security_and_session(request: Request, call_next):
@@ -300,7 +367,11 @@ def create_app(
             response.set_cookie(SESSION_COOKIE, "default", httponly=False, samesite="lax", path="/")
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["Referrer-Policy"] = "no-referrer"
-        if request.url.path.startswith("/api/media/") or request.url.path.startswith("/api/assets/"):
+        if (
+            request.url.path.startswith("/api/media/")
+            or request.url.path.startswith("/api/assets/")
+            or request.url.path.startswith("/api/debug/media/")
+        ):
             response.headers.setdefault("Accept-Ranges", "bytes")
         else:
             response.headers.setdefault("Cache-Control", "no-store")
@@ -358,6 +429,219 @@ def create_app(
         saved = validated.model_dump()
         db.save_generation_settings(saved)
         return {"settings": saved, "mock_controls_enabled": validated.provider == "mock" and config.mock_controls_enabled}
+
+    # ── 生成调试台 API（支持 ComfyUI 与可灵的所有图片/视频分支调试） ────────────
+
+    @app.get("/api/debug/meta")
+    def get_debug_meta(authorization: str = Header(default="")):
+        """返回 ComfyUI 与可灵的默认模型、参数、预置提示词及参考图列表。"""
+        require_settings_token(authorization)
+        return build_debug_meta(config, generation_settings())
+
+    @app.post("/api/debug/preset-prompt")
+    def generate_debug_preset_prompt(body: PresetPromptRequest, authorization: str = Header(default="")):
+        """按场景与物种装扮生成与正式链路一致的默认提示词及推荐参数。"""
+        require_settings_token(authorization)
+        return build_preset_prompt(body, generation_settings())
+
+    @app.get("/api/debug/comfyui/info")
+    async def get_debug_comfyui_info(base_url: str = "", authorization: str = Header(default="")):
+        """探测指定 ComfyUI 服务的连通性、GPU 设备及可用模型和采样器列表。"""
+        require_settings_token(authorization)
+        try:
+            return await runner.inspect_comfyui(base_url)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+    @app.get("/api/debug/runs")
+    def list_debug_runs(request: Request, authorization: str = Header(default="")):
+        """列出当前会话的调试历史记录。"""
+        require_settings_token(authorization)
+        session_id = resolve_session_id(request)
+        runs = db.list_debug_runs(session_id)
+        return {"runs": [serialize_debug_run(item, session_id) for item in runs]}
+
+    @app.get("/api/debug/runs/{run_id}")
+    def get_debug_run(request: Request, run_id: str, authorization: str = Header(default="")):
+        """查询单次调试任务的状态、参数、请求详情与生成结果。"""
+        require_settings_token(authorization)
+        session_id = resolve_session_id(request)
+        run = db.get_debug_run(session_id, run_id)
+        if not run:
+            raise HTTPException(404, "调试任务不存在")
+        return {"run": serialize_debug_run(run, session_id)}
+
+    @app.post("/api/debug/runs", status_code=202)
+    async def submit_debug_run(
+        request: Request,
+        provider: DebugProvider = Form(...),
+        media_type: DebugMediaType = Form(...),
+        params_json: str = Form(...),
+        preset_label: str = Form(default=""),
+        primary_source: str | None = Form(default=None),
+        secondary_source: str | None = Form(default=None),
+        primary_file: UploadFile | None = File(default=None),
+        secondary_file: UploadFile | None = File(default=None),
+        authorization: str = Header(default=""),
+    ):
+        """提交一次独立的 ComfyUI 或可灵图片/视频调试生成任务。"""
+        require_settings_token(authorization)
+        session_id = resolve_session_id(request)
+
+        try:
+            raw_params = json.loads(params_json)
+            if not isinstance(raw_params, dict):
+                raise ValueError("params_json 必须是 JSON 对象")
+        except ValueError as exc:
+            raise HTTPException(422, f"调试参数 JSON 格式无效：{exc}") from exc
+
+        try:
+            if provider == "comfyui" and media_type == "image":
+                validated_params = ComfyUIImageParams.model_validate(raw_params)
+                endpoint = validate_http_endpoint(validated_params.base_url or config.comfyui_base_url)
+                normalized_params = validated_params.model_dump()
+                normalized_params["base_url"] = endpoint
+            elif provider == "comfyui" and media_type == "video":
+                validated_params = ComfyUIVideoParams.model_validate(raw_params)
+                endpoint = validate_http_endpoint(validated_params.base_url or config.comfyui_base_url)
+                normalized_params = validated_params.model_dump()
+                normalized_params["base_url"] = endpoint
+            elif provider == "kling" and media_type == "image":
+                if not config.kling_api_key:
+                    raise HTTPException(422, "请先在后端配置 KLING_API_KEY")
+                validated_params = KlingImageParams.model_validate(raw_params)
+                endpoint = config.kling_base_url
+                normalized_params = validated_params.model_dump()
+            else:
+                if not config.kling_api_key:
+                    raise HTTPException(422, "请先在后端配置 KLING_API_KEY")
+                validated_params = KlingVideoParams.model_validate(raw_params)
+                endpoint = config.kling_base_url
+                normalized_params = validated_params.model_dump()
+        except ValidationError as exc:
+            first_msg = exc.errors()[0].get("msg", "参数校验失败") if exc.errors() else "参数校验失败"
+            raise HTTPException(422, f"调试参数不合法：{first_msg}") from exc
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+        run_id = uuid.uuid4().hex
+        run_dir = config.data_dir / "debug_runs" / run_id
+        inputs_dir = run_dir / "inputs"
+        input_files: dict[str, dict] = {}
+
+        async def _store_input(
+            slot: Literal["primary", "secondary"],
+            upload: UploadFile | None,
+            source: str | None,
+            *,
+            required: bool,
+        ) -> None:
+            if upload is not None:
+                try:
+                    content = await upload.read(config.max_upload_bytes + 1)
+                    if len(content) > config.max_upload_bytes:
+                        raise HTTPException(413, f"上传参考图不能超过 {config.max_upload_bytes // 1024 // 1024} MB")
+                    saved_path = await asyncio.to_thread(save_uploaded_debug_image, content, inputs_dir, slot)
+                    label = upload.filename or f"{slot}{saved_path.suffix}"
+                except ValueError as exc:
+                    raise HTTPException(422, str(exc)) from exc
+                finally:
+                    await upload.close()
+                input_files[slot] = {
+                    "filename": saved_path.name,
+                    "rel_path": runner._rel_path(saved_path),
+                    "label": label[:120],
+                }
+            elif source and source.strip():
+                try:
+                    src_path = runner.resolve_source_image(session_id, source.strip())
+                    saved_path = await asyncio.to_thread(runner.copy_source_to_run, src_path, inputs_dir, slot)
+                except ValueError as exc:
+                    raise HTTPException(422, str(exc)) from exc
+                input_files[slot] = {
+                    "filename": saved_path.name,
+                    "rel_path": runner._rel_path(saved_path),
+                    "label": source.strip(),
+                }
+            elif required:
+                raise HTTPException(422, "请上传或选择一张主参考图（宠物原照或视频首帧）")
+
+        try:
+            await _store_input("primary", primary_file, primary_source, required=True)
+            need_secondary = (
+                (provider == "comfyui" and media_type == "video" and not normalized_params["use_same_last_frame"])
+                or (provider == "kling" and media_type == "video" and normalized_params["last_frame_mode"] == "custom")
+            )
+            await _store_input("secondary", secondary_file, secondary_source, required=need_secondary)
+        except Exception:
+            shutil.rmtree(run_dir, ignore_errors=True)
+            raise
+
+        run = db.create_debug_run(
+            run_id=run_id,
+            session_id=session_id,
+            provider=provider,
+            media_type=media_type,
+            preset_label=preset_label.strip()[:120],
+            endpoint=endpoint,
+            params=normalized_params,
+            input_files=input_files,
+        )
+        runner.enqueue(run_id)
+        return {"run": serialize_debug_run(run, session_id)}
+
+    @app.post("/api/debug/runs/{run_id}/cancel")
+    async def cancel_debug_run(request: Request, run_id: str, authorization: str = Header(default="")):
+        """取消运行中的调试任务。"""
+        require_settings_token(authorization)
+        session_id = resolve_session_id(request)
+        run = await runner.cancel_run(session_id, run_id)
+        if not run:
+            raise HTTPException(404, "调试任务不存在")
+        return {"run": serialize_debug_run(run, session_id)}
+
+    @app.delete("/api/debug/runs/{run_id}")
+    async def delete_debug_run(request: Request, run_id: str, authorization: str = Header(default="")):
+        """删除历史调试记录及对应磁盘文件。"""
+        require_settings_token(authorization)
+        session_id = resolve_session_id(request)
+        deleted = await runner.delete_run(session_id, run_id)
+        if not deleted:
+            raise HTTPException(404, "调试任务不存在")
+        return {"deleted_run_id": run_id}
+
+    @app.get("/api/debug/media/{run_id}/{kind}/{filename}")
+    def get_debug_media(
+        request: Request,
+        run_id: str,
+        kind: Literal["inputs", "outputs"],
+        filename: str,
+        token: str = "",
+        authorization: str = Header(default=""),
+    ):
+        """读取调试任务的输入/输出媒体文件，支持 Header 或查询令牌鉴权与 Range 请求。"""
+        require_settings_token(authorization, token)
+        if "/" in filename or "\\" in filename or filename in {".", ".."}:
+            raise HTTPException(400, "非法文件名")
+        session_id = resolve_session_id(request)
+        run = db.get_debug_run(session_id, run_id)
+        if not run:
+            raise HTTPException(404, "调试任务不存在")
+        rel_path = f"debug_runs/{run_id}/{kind}/{filename}"
+        try:
+            path = runner.resolve_data_path(rel_path)
+        except FileNotFoundError as exc:
+            raise HTTPException(400, "非法文件路径") from exc
+        if not path.is_file():
+            raise HTTPException(404, "媒体文件不存在")
+        mime_map = {
+            ".jpg": "image/jpeg",
+            ".jpeg": "image/jpeg",
+            ".png": "image/png",
+            ".webp": "image/webp",
+            ".mp4": "video/mp4",
+        }
+        return FileResponse(path, media_type=mime_map.get(path.suffix.lower(), "application/octet-stream"))
 
     @app.get("/api/assets/manifest")
     def get_assets_manifest():

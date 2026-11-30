@@ -87,6 +87,29 @@ CREATE TABLE IF NOT EXISTS generation_settings (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     settings_json TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS debug_runs (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    provider TEXT NOT NULL CHECK (provider IN ('comfyui', 'kling')),
+    media_type TEXT NOT NULL CHECK (media_type IN ('image', 'video')),
+    preset_label TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL CHECK (status IN ('queued', 'running', 'ready', 'failed', 'cancelled')),
+    stage TEXT NOT NULL DEFAULT 'queued',
+    progress INTEGER NOT NULL DEFAULT 0,
+    endpoint TEXT NOT NULL DEFAULT '',
+    remote_task_id TEXT,
+    params_json TEXT NOT NULL DEFAULT '{}',
+    request_payload_json TEXT NOT NULL DEFAULT '{}',
+    input_files_json TEXT NOT NULL DEFAULT '{}',
+    output_files_json TEXT NOT NULL DEFAULT '[]',
+    error_message TEXT,
+    elapsed_ms INTEGER,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_debug_runs_session ON debug_runs(session_id, created_at DESC);
 """
 
 
@@ -145,6 +168,29 @@ def _row_to_version(row: sqlite3.Row) -> dict:
         "actions": json.loads(row["actions_json"]),
         "validated": bool(row["validated"]),
         "created_at": row["created_at"],
+    }
+
+
+def _row_to_debug_run(row: sqlite3.Row) -> dict:
+    return {
+        "id": row["id"],
+        "session_id": row["session_id"],
+        "provider": row["provider"],
+        "media_type": row["media_type"],
+        "preset_label": row["preset_label"],
+        "status": row["status"],
+        "stage": row["stage"],
+        "progress": row["progress"],
+        "endpoint": row["endpoint"],
+        "remote_task_id": row["remote_task_id"],
+        "params": json.loads(row["params_json"]),
+        "request_payload": json.loads(row["request_payload_json"]),
+        "input_files": json.loads(row["input_files_json"]),
+        "output_files": json.loads(row["output_files_json"]),
+        "error_message": row["error_message"],
+        "elapsed_ms": row["elapsed_ms"],
+        "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
     }
 
 
@@ -623,3 +669,134 @@ class DemoDatabase:
         """清除当前会话保存的自定义壁纸记录，恢复回默认壁纸状态。"""
         with self._lock, self._conn:
             self._conn.execute("DELETE FROM current_wallpapers WHERE session_id = ?", (session_id,))
+
+    def create_debug_run(
+        self,
+        *,
+        run_id: str,
+        session_id: str,
+        provider: str,
+        media_type: str,
+        preset_label: str,
+        endpoint: str,
+        params: dict,
+        input_files: dict,
+    ) -> dict:
+        """创建一条新的调试生成任务记录。"""
+        ts = now_iso()
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO debug_runs (
+                    id, session_id, provider, media_type, preset_label, status, stage, progress,
+                    endpoint, params_json, request_payload_json, input_files_json, output_files_json,
+                    created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, 'queued', 'queued', 0, ?, ?, '{}', ?, '[]', ?, ?)
+                """,
+                (
+                    run_id,
+                    session_id,
+                    provider,
+                    media_type,
+                    preset_label,
+                    endpoint,
+                    json.dumps(params, ensure_ascii=False),
+                    json.dumps(input_files, ensure_ascii=False),
+                    ts,
+                    ts,
+                ),
+            )
+            row = self._conn.execute("SELECT * FROM debug_runs WHERE id = ?", (run_id,)).fetchone()
+        assert row is not None
+        return _row_to_debug_run(row)
+
+    def get_debug_run(self, session_id: str, run_id: str) -> dict | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM debug_runs WHERE id = ? AND session_id = ?", (run_id, session_id)
+            ).fetchone()
+        return _row_to_debug_run(row) if row else None
+
+    def get_debug_run_any(self, run_id: str) -> dict | None:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM debug_runs WHERE id = ?", (run_id,)).fetchone()
+        return _row_to_debug_run(row) if row else None
+
+    def list_debug_runs(self, session_id: str, limit: int = 50) -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM debug_runs WHERE session_id = ? ORDER BY created_at DESC LIMIT ?",
+                (session_id, limit),
+            ).fetchall()
+        return [_row_to_debug_run(r) for r in rows]
+
+    def update_debug_run(
+        self,
+        run_id: str,
+        *,
+        status: str | None = None,
+        stage: str | None = None,
+        progress: int | None = None,
+        endpoint: str | None = None,
+        remote_task_id: str | None = None,
+        request_payload: dict | None = None,
+        output_files: list[dict] | None = None,
+        error_message: str | None = ...,  # type: ignore[assignment]
+        elapsed_ms: int | None = None,
+    ) -> dict | None:
+        with self._lock, self._conn:
+            current = self._conn.execute("SELECT * FROM debug_runs WHERE id = ?", (run_id,)).fetchone()
+            if not current:
+                return None
+            new_status = status if status is not None else current["status"]
+            new_stage = stage if stage is not None else current["stage"]
+            new_progress = progress if progress is not None else current["progress"]
+            new_endpoint = endpoint if endpoint is not None else current["endpoint"]
+            new_remote_id = remote_task_id if remote_task_id is not None else current["remote_task_id"]
+            new_payload = (
+                json.dumps(request_payload, ensure_ascii=False)
+                if request_payload is not None
+                else current["request_payload_json"]
+            )
+            new_outputs = (
+                json.dumps(output_files, ensure_ascii=False)
+                if output_files is not None
+                else current["output_files_json"]
+            )
+            new_error = current["error_message"] if error_message is ... else error_message
+            new_elapsed = elapsed_ms if elapsed_ms is not None else current["elapsed_ms"]
+            self._conn.execute(
+                """
+                UPDATE debug_runs
+                SET status = ?, stage = ?, progress = ?, endpoint = ?, remote_task_id = ?,
+                    request_payload_json = ?, output_files_json = ?, error_message = ?,
+                    elapsed_ms = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    new_status,
+                    new_stage,
+                    new_progress,
+                    new_endpoint,
+                    new_remote_id,
+                    new_payload,
+                    new_outputs,
+                    new_error,
+                    new_elapsed,
+                    now_iso(),
+                    run_id,
+                ),
+            )
+            row = self._conn.execute("SELECT * FROM debug_runs WHERE id = ?", (run_id,)).fetchone()
+        return _row_to_debug_run(row) if row else None
+
+    def delete_debug_run(self, session_id: str, run_id: str) -> dict | None:
+        with self._lock, self._conn:
+            row = self._conn.execute(
+                "SELECT * FROM debug_runs WHERE id = ? AND session_id = ?", (run_id, session_id)
+            ).fetchone()
+            if not row:
+                return None
+            self._conn.execute("DELETE FROM debug_runs WHERE id = ? AND session_id = ?", (run_id, session_id))
+        return _row_to_debug_run(row)

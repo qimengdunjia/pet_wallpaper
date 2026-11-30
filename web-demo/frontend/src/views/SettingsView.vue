@@ -33,6 +33,7 @@ async function unlock() {
   try {
     const result = await unlockGenerationSettings(password.value);
     token = result.token;
+    systemState.settingsToken = result.token;
     settings.value = result.settings;
   } catch (err) {
     error.value = err instanceof Error ? err.message : "无法打开设置";
@@ -64,6 +65,7 @@ async function save() {
   } catch (err) {
     if (err instanceof ApiError && err.status === 401) {
       token = "";
+      systemState.settingsToken = "";
       settings.value = undefined;
     }
     error.value = err instanceof Error ? err.message : "保存设置失败";
@@ -81,6 +83,14 @@ async function save() {
           <img :src="backIcon" alt="" />
         </button>
         <h1 id="settings-title">生成设置</h1>
+        <button
+          class="btn btn-soft btn-sm settings-debug-btn"
+          type="button"
+          data-testid="open-debug-from-settings"
+          @click="setRoute('debug')"
+        >
+          生成调试台
+        </button>
       </header>
 
       <form v-if="!settings" class="settings-lock" @submit.prevent="unlock">
@@ -184,6 +194,7 @@ async function save() {
 
 .settings-header { display: flex; align-items: center; gap: 14px; margin-bottom: 24px; }
 .settings-header h1 { margin: 0; font-size: clamp(24px, 2.5vw, 38px); }
+.settings-debug-btn { margin-left: auto; }
 .settings-back { width: 36px; height: 36px; }
 .settings-back img { width: 18px; height: 18px; }
 .settings-form, .settings-lock { display: grid; gap: 20px; }

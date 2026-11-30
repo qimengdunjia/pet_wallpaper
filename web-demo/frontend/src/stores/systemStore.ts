@@ -20,6 +20,7 @@ const VALID_ROUTES = new Set<RouteView>([
   "generating",
   "wallpaper",
   "settings",
+  "debug",
 ]);
 
 function readRouteFromHash(): RouteView {
@@ -30,7 +31,8 @@ function readRouteFromHash(): RouteView {
 
 export const systemState = reactive({
   route: readRouteFromHash() as RouteView,
-  settingsReturnRoute: "welcome" as Exclude<RouteView, "settings">,
+  settingsReturnRoute: "welcome" as Exclude<RouteView, "settings" | "debug">,
+  settingsToken: "",
   // 用于让离开页面前发出的异步操作失效，即使用户又回到同一页面。
   routeRevision: 0,
   drivingMode: "parked" as DrivingMode,
@@ -58,7 +60,11 @@ let toastSeq = 0;
 /** 切换到 view，按 syncHash 同步浏览器地址，并更新实际导航的版本号。 */
 export function setRoute(view: RouteView, options?: { syncHash?: boolean }) {
   if (systemState.route !== view) {
-    if (view === "settings" && systemState.route !== "settings") {
+    if (
+      (view === "settings" || view === "debug") &&
+      systemState.route !== "settings" &&
+      systemState.route !== "debug"
+    ) {
       systemState.settingsReturnRoute = systemState.route;
     }
     if (view !== "wallpaper") {
@@ -142,6 +148,7 @@ export function dismissSafetyAlert() {
 export function resetSystemState() {
   setRoute("welcome", { syncHash: false });
   systemState.settingsReturnRoute = "welcome";
+  systemState.settingsToken = "";
   systemState.drivingMode = "parked";
   systemState.alertVisible = false;
   systemState.toast = null;

@@ -1,12 +1,21 @@
 // 文件用途：封装网页 Demo 的同源接口，包含宠物档案、生成任务和设置管理。
 import type {
   AppConfig,
+  ComfyUIInfoResponse,
   CurrentWallpaper,
+  DebugMediaType,
+  DebugMeta,
+  DebugPreset,
+  DebugProvider,
+  DebugRun,
+  DecorationAccessory,
+  DecorationBackground,
   DecorationChoice,
   Gender,
   GenerationJob,
   GenerationSettings,
   PetProfile,
+  PresetPromptResponse,
   Species,
 } from "@/types";
 
@@ -208,4 +217,116 @@ export async function saveCurrentWallpaper(petId: string, versionId: string): Pr
     body: JSON.stringify({ pet_id: petId, version_id: versionId }),
   });
   return data.current;
+}
+
+/** 为调试媒体地址附加短期访问令牌，供 <img> / <video> 标签直接加载。 */
+export function buildDebugMediaUrl(url: string, token: string): string {
+  if (!token) return url;
+  const separator = url.includes("?") ? "&" : "?";
+  return `${url}${separator}token=${encodeURIComponent(token)}`;
+}
+
+/** 获取调试台默认模型、参数、预置提示词与参考图清单。 */
+export function fetchDebugMeta(token: string): Promise<DebugMeta> {
+  return requestJson<DebugMeta>("/api/debug/meta", {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+}
+
+/** 根据分支、媒体类型与物种装扮参数生成与正式流程一致的预设提示词。 */
+export function fetchDebugPresetPrompt(
+  token: string,
+  input: {
+    provider: DebugProvider;
+    media_type: DebugMediaType;
+    preset: DebugPreset;
+    species: Species;
+    background?: DecorationBackground;
+    accessory?: DecorationAccessory;
+    include_decoration_constraint?: boolean;
+  },
+): Promise<PresetPromptResponse> {
+  return requestJson<PresetPromptResponse>("/api/debug/preset-prompt", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+    body: JSON.stringify(input),
+  });
+}
+
+/** 探测 ComfyUI 服务连通性、GPU 设备及可用模型列表。 */
+export function inspectDebugComfyUI(token: string, baseUrl: string): Promise<ComfyUIInfoResponse> {
+  const qs = baseUrl.trim() ? `?base_url=${encodeURIComponent(baseUrl.trim())}` : "";
+  return requestJson<ComfyUIInfoResponse>(`/api/debug/comfyui/info${qs}`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+}
+
+/** 列出当前会话的历史调试任务。 */
+export async function fetchDebugRuns(token: string): Promise<DebugRun[]> {
+  const data = await requestJson<{ runs: DebugRun[] }>("/api/debug/runs", {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  return data.runs;
+}
+
+/** 查询单条调试任务最新状态。 */
+export async function fetchDebugRun(token: string, runId: string): Promise<DebugRun> {
+  const data = await requestJson<{ run: DebugRun }>(`/api/debug/runs/${encodeURIComponent(runId)}`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  return data.run;
+}
+
+/** 提交新的 ComfyUI 或可灵图片/视频调试生成任务。 */
+export async function submitDebugRun(
+  token: string,
+  input: {
+    provider: DebugProvider;
+    mediaType: DebugMediaType;
+    params: Record<string, unknown>;
+    presetLabel?: string;
+    primaryFile?: File | null;
+    primarySource?: string | null;
+    secondaryFile?: File | null;
+    secondarySource?: string | null;
+  },
+): Promise<DebugRun> {
+  const form = new FormData();
+  form.append("provider", input.provider);
+  form.append("media_type", input.mediaType);
+  form.append("params_json", JSON.stringify(input.params));
+  if (input.presetLabel) form.append("preset_label", input.presetLabel);
+  if (input.primaryFile) {
+    form.append("primary_file", input.primaryFile, input.primaryFile.name);
+  } else if (input.primarySource) {
+    form.append("primary_source", input.primarySource);
+  }
+  if (input.secondaryFile) {
+    form.append("secondary_file", input.secondaryFile, input.secondaryFile.name);
+  } else if (input.secondarySource) {
+    form.append("secondary_source", input.secondarySource);
+  }
+  const data = await requestJson<{ run: DebugRun }>("/api/debug/runs", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${token}` },
+    body: form,
+  });
+  return data.run;
+}
+
+/** 取消正在执行的调试任务。 */
+export async function cancelDebugRun(token: string, runId: string): Promise<DebugRun> {
+  const data = await requestJson<{ run: DebugRun }>(`/api/debug/runs/${encodeURIComponent(runId)}/cancel`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  return data.run;
+}
+
+/** 删除指定历史调试任务及其磁盘文件。 */
+export function deleteDebugRun(token: string, runId: string): Promise<{ deleted_run_id: string }> {
+  return requestJson<{ deleted_run_id: string }>(`/api/debug/runs/${encodeURIComponent(runId)}`, {
+    method: "DELETE",
+    headers: { Authorization: `Bearer ${token}` },
+  });
 }

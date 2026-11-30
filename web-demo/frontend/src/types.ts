@@ -13,7 +13,8 @@ export type RouteView =
   | "onboarding-decoration"
   | "generating"
   | "wallpaper"
-  | "settings";
+  | "settings"
+  | "debug";
 
 export type DecorationBackground = "cream" | "pink" | "blue" | "lavender";
 export type DecorationAccessory = "none" | "bow-tie" | "bandana" | "glasses" | "santa-hat";
@@ -126,4 +127,209 @@ export interface AppConfig {
     dog: string;
   };
   default_wallpaper?: CurrentWallpaper | null;
+}
+
+export type DebugProvider = "comfyui" | "kling";
+export type DebugMediaType = "image" | "video";
+export type DebugPreset = "portrait" | "idle" | "idle-video" | "left" | "center" | "right";
+export type DebugRunStatus = "queued" | "running" | "ready" | "failed" | "cancelled";
+
+export interface ComfyUIImageParams {
+  base_url: string;
+  prompt: string;
+  auto_prefix_prompt: boolean;
+  width: number;
+  height: number;
+  seed: number;
+  steps: number;
+  cfg: number;
+  sampler_name: string;
+  scheduler: string;
+  denoise: number;
+  unet_name: string;
+  weight_dtype: string;
+  clip_name: string;
+  clip_type: string;
+  clip_device: string;
+  vae_name: string;
+  flatten_secondary_rgba: boolean;
+  custom_workflow?: Record<string, unknown> | null;
+}
+
+export interface ComfyUIVideoParams {
+  base_url: string;
+  prompt: string;
+  wrap_timeline: boolean;
+  soundscape: string;
+  non_diegetic_music: string;
+  use_same_last_frame: boolean;
+  sample_width: number;
+  sample_height: number;
+  output_width: number;
+  output_height: number;
+  fps: number;
+  duration_seconds: number;
+  model_frames: number | null;
+  seed: number;
+  sampler_name: string;
+  sigmas: string;
+  upscale_method: string;
+  crop: string;
+  resample_strategy: string;
+  unet_name: string;
+  weight_dtype: string;
+  lora_name: string;
+  lora_strength: number;
+  clip_name: string;
+  clip_type: string;
+  clip_device: string;
+  vae_name: string;
+  custom_workflow?: Record<string, unknown> | null;
+}
+
+export interface KlingImageParams {
+  prompt: string;
+  auto_format_prompt: boolean;
+  model_name: string;
+  resolution: string;
+  aspect_ratio: string;
+  n: number;
+  result_type: string;
+  flatten_secondary_rgba: boolean;
+  extra_payload?: Record<string, unknown> | null;
+}
+
+export interface KlingVideoParams {
+  prompt: string;
+  auto_format_prompt: boolean;
+  model: string;
+  resolution: string;
+  duration: number;
+  last_frame_mode: "same" | "custom" | "none";
+  multi_shot: boolean;
+  extra_settings?: Record<string, unknown> | null;
+}
+
+export interface DebugSampleSource {
+  id: string;
+  label: string;
+  url: string;
+}
+
+export interface DebugMeta {
+  comfyui: {
+    default_base_url: string;
+    endpoints: string[];
+    image_defaults: ComfyUIImageParams;
+    video_defaults: ComfyUIVideoParams;
+    suggested_models: {
+      image_unets: string[];
+      video_unets: string[];
+      loras: string[];
+      clips: string[];
+      image_vaes: string[];
+      video_vaes: string[];
+      samplers: string[];
+      schedulers: string[];
+      weight_dtypes: string[];
+      upscale_methods: string[];
+      crops: string[];
+    };
+  };
+  kling: {
+    api_key_configured: boolean;
+    base_url: string;
+    image_defaults: KlingImageParams;
+    video_defaults: KlingVideoParams;
+    suggested_models: {
+      image_models: string[];
+      image_resolutions: string[];
+      aspect_ratios: string[];
+      result_types: string[];
+      video_models: string[];
+      video_resolutions: string[];
+    };
+  };
+  samples: DebugSampleSource[];
+  backgrounds: Array<{ id: DecorationBackground; label: string; color: string }>;
+  accessories: Array<{
+    id: DecorationAccessory;
+    label: string;
+    source: string | null;
+    thumbnail_url: string | null;
+  }>;
+  prompts: Record<Species, Record<ActionSlot | "image", string>>;
+  portrait_size: { width: number; height: number };
+}
+
+export interface ComfyUIInfoResponse {
+  online: boolean;
+  endpoint: string;
+  error?: string;
+  devices?: Array<{
+    name: string;
+    type: string;
+    vram_total_mb: number;
+    vram_free_mb: number;
+  }>;
+  models?: {
+    unets: string[];
+    weight_dtypes: string[];
+    clips: string[];
+    clip_types: string[];
+    vaes: string[];
+    loras: string[];
+    samplers: string[];
+    schedulers: string[];
+  };
+}
+
+export interface DebugMediaInput {
+  filename: string;
+  label: string;
+  url: string;
+  source_ref: string;
+}
+
+export interface DebugMediaOutput {
+  kind: "image" | "video";
+  filename: string;
+  url: string;
+  source_ref?: string;
+  remote_filename?: string;
+  format: string;
+  mime: string;
+  width: number;
+  height: number;
+  size_bytes: number;
+  fps?: number;
+  duration?: number;
+  aspect_ratio?: string;
+}
+
+export interface DebugRun {
+  id: string;
+  provider: DebugProvider;
+  media_type: DebugMediaType;
+  preset_label: string;
+  status: DebugRunStatus;
+  stage: string;
+  progress: number;
+  endpoint: string;
+  remote_task_id: string | null;
+  params: Record<string, unknown>;
+  request_payload: Record<string, unknown>;
+  inputs: Record<string, DebugMediaInput>;
+  outputs: DebugMediaOutput[];
+  error_message: string | null;
+  elapsed_ms: number | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PresetPromptResponse {
+  prompt: string;
+  recommended_params: Record<string, unknown>;
+  secondary_source: string | null;
+  preset_label: string;
 }

@@ -3,6 +3,13 @@
 from __future__ import annotations
 
 CLIP = "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors"
+DEFAULT_IMAGE_UNET = "minimax_h3_image_pruned_int8_convrot.safetensors"
+DEFAULT_IMAGE_VAE = "minimax_h3_image_vae_fp16.safetensors"
+DEFAULT_VIDEO_UNET = "minimax_h3_fl2va_pruned_fp8_scaled.safetensors"
+DEFAULT_VIDEO_LORA = "pika_h3_flex_fl2va_v1_bf16.safetensors"
+DEFAULT_VIDEO_VAE = "minimax_h3_video_vae_fp16.safetensors"
+DEFAULT_VIDEO_SIGMAS = "1.0, 0.972973, 0.923077, 0.8, 0.571429, 0.333333, 0.0"
+DEFAULT_VIDEO_SAMPLE_SIZE = (1344, 768)
 FPS = 24
 OUTPUT_NODE = "save"
 
@@ -11,13 +18,32 @@ def _node(class_type: str, **inputs) -> dict:
     return {"class_type": class_type, "inputs": inputs}
 
 
+def align_h3_video_frames(frames: int) -> int:
+    """将目标帧数向上对齐到 MiniMax H3 合法的 17k+5 序列长度。"""
+    target = max(5, int(frames))
+    return target + (5 - target % 17) % 17
+
+
 def image_workflow(
     reference: str, prompt: str, size: tuple[int, int], seed: int, prefix: str,
-    *, accessory_reference: str | None = None,
+    *,
+    accessory_reference: str | None = None,
+    unet_name: str = DEFAULT_IMAGE_UNET,
+    weight_dtype: str = "default",
+    clip_name: str = CLIP,
+    clip_type: str = "minimax",
+    clip_device: str = "default",
+    vae_name: str = DEFAULT_IMAGE_VAE,
+    steps: int = 6,
+    cfg: float = 1,
+    sampler_name: str = "euler",
+    scheduler: str = "simple",
+    denoise: float = 1,
+    auto_prefix_prompt: bool = True,
 ) -> dict:
     """组装生图节点，reference 为用户原照，accessory_reference 为可选装饰参考图。"""
     width, height = size
-    if prompt.startswith("<Picture 1>"):
+    if not auto_prefix_prompt or prompt.startswith("<Picture 1>"):
         full_prompt = prompt
     elif accessory_reference:
         full_prompt = f"<Picture 1> 为宠物参考图，<Picture 2> 为装饰物参考图。{prompt}"
@@ -25,16 +51,16 @@ def image_workflow(
         full_prompt = f"<Picture 1> 为宠物参考图。{prompt}"
     graph = {
         "reference": _node("LoadImage", image=reference),
-        "model": _node("UNETLoader", unet_name="minimax_h3_image_pruned_int8_convrot.safetensors", weight_dtype="default"),
-        "clip": _node("CLIPLoader", clip_name=CLIP, type="minimax", device="default"),
-        "vae": _node("VAELoader", vae_name="minimax_h3_image_vae_fp16.safetensors"),
+        "model": _node("UNETLoader", unet_name=unet_name, weight_dtype=weight_dtype),
+        "clip": _node("CLIPLoader", clip_name=clip_name, type=clip_type, device=clip_device),
+        "vae": _node("VAELoader", vae_name=vae_name),
         "conditioning": _node("MiniMaxH3ImageConditioning", clip=["clip", 0], vae=["vae", 0],
                               prompt=full_prompt, width=width, height=height,
                               **{"images.image_1": ["reference", 0]}),
         "negative": _node("ConditioningZeroOut", conditioning=["conditioning", 0]),
         "sample": _node("KSampler", model=["model", 0], positive=["conditioning", 0], negative=["negative", 0],
-                        latent_image=["conditioning", 1], seed=seed, steps=6, cfg=1, sampler_name="euler",
-                        scheduler="simple", denoise=1),
+                        latent_image=["conditioning", 1], seed=seed, steps=steps, cfg=cfg, sampler_name=sampler_name,
+                        scheduler=scheduler, denoise=denoise),
         "decode": _node("VAEDecode", samples=["sample", 0], vae=["vae", 0]),
         OUTPUT_NODE: _node("SaveImage", images=["decode", 0], filename_prefix=prefix),
     }
@@ -44,52 +70,88 @@ def image_workflow(
     return graph
 
 
-def video_workflow(reference: str, prompt: str, size: tuple[int, int], seed: int, prefix: str) -> dict:
-    """返回由模型生成全部画面帧的 4 秒视频执行图。
-
-    参数：
-        reference: 待机参考图在 ComfyUI 中的路径，用于首尾姿态条件。
-        prompt: 该段视频的动作与画面描述。
-        size: 成片的宽度和高度，单位为像素。
-        seed: 模型采样的随机种子。
-        prefix: ComfyUI 成片的文件名前缀。
-    """
+def video_workflow(
+    reference: str, prompt: str, size: tuple[int, int], seed: int, prefix: str,
+    *,
+    last_frame_reference: str | None = None,
+    sample_size: tuple[int, int] = DEFAULT_VIDEO_SAMPLE_SIZE,
+    fps: int = FPS,
+    duration_seconds: float = 4.0,
+    model_frames: int | None = None,
+    unet_name: str = DEFAULT_VIDEO_UNET,
+    weight_dtype: str = "default",
+    lora_name: str | None = DEFAULT_VIDEO_LORA,
+    lora_strength: float = 1,
+    clip_name: str = CLIP,
+    clip_type: str = "minimax",
+    clip_device: str = "default",
+    vae_name: str = DEFAULT_VIDEO_VAE,
+    sampler_name: str = "lcm",
+    sigmas: str = DEFAULT_VIDEO_SIGMAS,
+    upscale_method: str = "bicubic",
+    crop: str = "center",
+    resample_strategy: str = "uniform",
+    wrap_timeline: bool = True,
+    soundscape: str = "None.",
+    non_diegetic_music: str = "None.",
+) -> dict:
+    """返回由模型生成全部画面帧的视频执行图，默认与线上 4 秒待机/动作规格一致。"""
     width, height = size
-    sample_width, sample_height = 1344, 768
-    frames = 4 * FPS
-    model_frames = frames + (5 - frames % 17) % 17  # H3 的合法帧数为 17k+5。
-    timeline = (
-        "How the reference pictures align with the target video — Picture 1 (from Shot 1) aligns with the "
-        f"0.00-second mark; Picture 2 (from Shot 1) aligns with the {(model_frames - 1) / FPS:.2f}-second mark.\n\n"
-        f"integrated_multimodal_description: [Shot 1] {prompt}\n\n"
-        "overall_soundscape: None.\nnon_diegetic_music: None."
-    )
-    scale = {"width": width, "height": height, "upscale_method": "bicubic", "crop": "center"}
-    return {
+    sample_width, sample_height = sample_size
+    frames = max(1, round(duration_seconds * fps))
+    resolved_model_frames = int(model_frames) if model_frames is not None else align_h3_video_frames(frames)
+    if wrap_timeline:
+        timeline = (
+            "How the reference pictures align with the target video — Picture 1 (from Shot 1) aligns with the "
+            f"0.00-second mark; Picture 2 (from Shot 1) aligns with the {(resolved_model_frames - 1) / fps:.2f}-second mark.\n\n"
+            f"integrated_multimodal_description: [Shot 1] {prompt}\n\n"
+            f"overall_soundscape: {soundscape}\nnon_diegetic_music: {non_diegetic_music}"
+        )
+    else:
+        timeline = prompt
+    scale = {"width": width, "height": height, "upscale_method": upscale_method, "crop": crop}
+    graph = {
         "reference": _node("LoadImage", image=reference),
         # 先将参考图等比居中裁切到采样尺寸，避免节点对首帧拉伸、对尾帧裁切。
         "scale_reference": _node("ImageScale", image=["reference", 0], width=sample_width, height=sample_height,
-                                 upscale_method="bicubic", crop="center"),
-        "model": _node("UNETLoader", unet_name="minimax_h3_fl2va_pruned_fp8_scaled.safetensors", weight_dtype="default"),
-        "lora": _node("LoraLoaderModelOnly", model=["model", 0], lora_name="pika_h3_flex_fl2va_v1_bf16.safetensors",
-                      strength_model=1),
-        "clip": _node("CLIPLoader", clip_name=CLIP, type="minimax", device="default"),
-        "vae": _node("VAELoader", vae_name="minimax_h3_video_vae_fp16.safetensors"),
+                                 upscale_method=upscale_method, crop=crop),
+        "model": _node("UNETLoader", unet_name=unet_name, weight_dtype=weight_dtype),
+        "clip": _node("CLIPLoader", clip_name=clip_name, type=clip_type, device=clip_device),
+        "vae": _node("VAELoader", vae_name=vae_name),
+    }
+    last_frame_input = ["scale_reference", 0]
+    if last_frame_reference:
+        graph["last_reference"] = _node("LoadImage", image=last_frame_reference)
+        graph["scale_last_reference"] = _node(
+            "ImageScale", image=["last_reference", 0], width=sample_width, height=sample_height,
+            upscale_method=upscale_method, crop=crop,
+        )
+        last_frame_input = ["scale_last_reference", 0]
+
+    guider_model = ["model", 0]
+    if lora_name:
+        graph["lora"] = _node(
+            "LoraLoaderModelOnly", model=["model", 0], lora_name=lora_name, strength_model=lora_strength,
+        )
+        guider_model = ["lora", 0]
+
+    graph.update({
         "conditioning": _node("MiniMaxH3ImageToVideo", clip=["clip", 0], vae=["vae", 0], prompt=timeline,
-                              width=sample_width, height=sample_height, length=model_frames,
-                              first_frame=["scale_reference", 0], last_frame=["scale_reference", 0]),
+                              width=sample_width, height=sample_height, length=resolved_model_frames,
+                              first_frame=["scale_reference", 0], last_frame=last_frame_input),
         "noise": _node("RandomNoise", noise_seed=seed),
-        "guider": _node("BasicGuider", model=["lora", 0], conditioning=["conditioning", 0]),
-        "sampler": _node("KSamplerSelect", sampler_name="lcm"),
-        "sigmas": _node("ManualSigmas", sigmas="1.0, 0.972973, 0.923077, 0.8, 0.571429, 0.333333, 0.0"),
+        "guider": _node("BasicGuider", model=guider_model, conditioning=["conditioning", 0]),
+        "sampler": _node("KSamplerSelect", sampler_name=sampler_name),
+        "sigmas": _node("ManualSigmas", sigmas=sigmas),
         "sample": _node("SamplerCustomAdvanced", noise=["noise", 0], guider=["guider", 0], sampler=["sampler", 0],
                         sigmas=["sigmas", 0], latent_image=["conditioning", 1]),
         "decode": _node("VAEDecode", samples=["sample", 0], vae=["vae", 0]),
-        "preview": _node("CreateVideo", images=["decode", 0], fps=FPS),
-        "resample": _node("VideoFrameSample", video=["preview", 0], num_frames=frames, strategy="uniform", seed=0),
+        "preview": _node("CreateVideo", images=["decode", 0], fps=fps),
+        "resample": _node("VideoFrameSample", video=["preview", 0], num_frames=frames, strategy=resample_strategy, seed=0),
         "components": _node("GetVideoComponents", video=["resample", 0]),
         # 首尾与中间帧统一使用模型解码结果，避免静态参考图带来的清晰度突变。
         "scale_frames": _node("ImageScale", image=["components", 0], **scale),
-        "video": _node("CreateVideo", images=["scale_frames", 0], fps=FPS),
+        "video": _node("CreateVideo", images=["scale_frames", 0], fps=fps),
         OUTPUT_NODE: _node("SaveVideo", video=["video", 0], filename_prefix=prefix, format="mp4", **{"format.codec": "h264"}),
-    }
+    })
+    return graph

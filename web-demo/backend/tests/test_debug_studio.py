@@ -1,0 +1,514 @@
+"""文件用途：离线验证生成调试台的鉴权、预设、ComfyUI 与可灵图片/视频全参数调试链路。"""
+
+from __future__ import annotations
+
+import json
+import time
+from io import BytesIO
+from pathlib import Path
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+from PIL import Image
+
+from app.comfyui_workflows import OUTPUT_NODE
+from app.config import Settings
+from app.main import create_app
+
+ASSETS_DIR = Path(__file__).resolve().parents[2] / "assets"
+SAMPLE_MP4 = ASSETS_DIR / "samples" / "cat" / "left.mp4"
+
+
+def _make_png_bytes(width: int = 360, height: int = 360, color=(120, 180, 240, 255)) -> bytes:
+    buf = BytesIO()
+    Image.new("RGBA", (width, height), color).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _unlock(client: TestClient, password: str = "debug-secret") -> str:
+    resp = client.post("/api/settings/unlock", json={"password": password})
+    assert resp.status_code == 200
+    return resp.json()["token"]
+
+
+def _wait_run_done(client: TestClient, token: str, run_id: str, timeout: float = 5.0) -> dict:
+    deadline = time.monotonic() + timeout
+    headers = {"Authorization": f"Bearer {token}"}
+    while time.monotonic() < deadline:
+        resp = client.get(f"/api/debug/runs/{run_id}", headers=headers)
+        assert resp.status_code == 200
+        run = resp.json()["run"]
+        if run["status"] in {"ready", "failed", "cancelled"}:
+            return run
+        time.sleep(0.05)
+    raise AssertionError(f"调试任务 {run_id} 在 {timeout}s 内未结束")
+
+
+def _build_test_settings(tmp_path: Path) -> Settings:
+    return Settings(
+        provider="mock",
+        data_dir=tmp_path / "data",
+        assets_dir=ASSETS_DIR,
+        settings_password="debug-secret",
+        comfyui_base_url="http://comfy.local:8188",
+        comfyui_secondary_base_url="http://comfy2.local:8189",
+        comfyui_poll_seconds=0.02,
+        kling_api_key="test-secret-kling-key",
+        kling_base_url="https://kling.test",
+        kling_poll_seconds=0.02,
+        disable_worker_lock=True,
+    )
+
+
+def test_debug_endpoints_require_settings_token_and_return_meta_and_presets(tmp_path: Path):
+    """验证调试台接口需要密码令牌保护，元数据不泄露密钥，预设接口与线上规则一致。"""
+    app = create_app(_build_test_settings(tmp_path))
+    with TestClient(app) as client:
+        assert client.get("/api/debug/meta").status_code == 401
+        assert client.get("/api/debug/runs").status_code == 401
+
+        token = _unlock(client)
+        headers = {"Authorization": f"Bearer {token}"}
+
+        meta_resp = client.get("/api/debug/meta", headers=headers)
+        assert meta_resp.status_code == 200
+        meta = meta_resp.json()
+        assert "test-secret-kling-key" not in json.dumps(meta)
+        assert meta["kling"]["api_key_configured"] is True
+        assert meta["comfyui"]["endpoints"] == ["http://comfy.local:8188", "http://comfy2.local:8189"]
+        assert meta["comfyui"]["image_defaults"]["steps"] == 6
+        assert meta["comfyui"]["video_defaults"]["lora_name"].endswith(".safetensors")
+
+        # 测试 ComfyUI 待机图预设（含配饰）
+        idle_preset = client.post(
+            "/api/debug/preset-prompt",
+            headers=headers,
+            json={
+                "provider": "comfyui",
+                "media_type": "image",
+                "preset": "idle",
+                "species": "dog",
+                "background": "pink",
+                "accessory": "bow-tie",
+            },
+        )
+        assert idle_preset.status_code == 200
+        idle_data = idle_preset.json()
+        assert "<Picture 1>" in idle_data["prompt"]
+        assert "<Picture 2>" in idle_data["prompt"]
+        assert "#FADEE4" in idle_data["prompt"]
+        assert idle_data["secondary_source"] == "accessory:bow-tie"
+        assert idle_data["recommended_params"] == {"width": 2560, "height": 1440}
+
+        # 测试 Kling 正面照预设（1:1，使用 <<<image_1>>>）
+        portrait_preset = client.post(
+            "/api/debug/preset-prompt",
+            headers=headers,
+            json={
+                "provider": "kling",
+                "media_type": "image",
+                "preset": "portrait",
+                "species": "cat",
+            },
+        )
+        assert portrait_preset.status_code == 200
+        p_data = portrait_preset.json()
+        assert "<<<image_1>>>" in p_data["prompt"]
+        assert p_data["recommended_params"] == {"aspect_ratio": "1:1"}
+        assert p_data["secondary_source"] is None
+
+        # 测试视频预设（开启与关闭装扮一致性约束）
+        vid_with = client.post(
+            "/api/debug/preset-prompt",
+            headers=headers,
+            json={
+                "provider": "kling",
+                "media_type": "video",
+                "preset": "left",
+                "species": "cat",
+                "include_decoration_constraint": True,
+            },
+        ).json()
+        vid_without = client.post(
+            "/api/debug/preset-prompt",
+            headers=headers,
+            json={
+                "provider": "kling",
+                "media_type": "video",
+                "preset": "left",
+                "species": "cat",
+                "include_decoration_constraint": False,
+            },
+        ).json()
+        assert "全程沿用首尾帧的背景颜色" in vid_with["prompt"]
+        assert "全程沿用首尾帧的背景颜色" not in vid_without["prompt"]
+
+
+def test_comfyui_probe_and_image_to_video_custom_params_flow(tmp_path: Path):
+    """验证 ComfyUI 节点探测、全参数自定义图片生成、复用产出作为自定义尾帧视频生成及删除清理。"""
+    captured_graphs: list[dict] = []
+    uploaded_files: list[str] = []
+    png_bytes = _make_png_bytes(512, 512)
+    mp4_bytes = SAMPLE_MP4.read_bytes()
+
+    async def comfy_handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/system_stats":
+            return httpx.Response(200, json={"devices": [{"name": "RTX 5090", "type": "cuda", "vram_total": 34359738368, "vram_free": 30000000000}]})
+        if path == "/object_info/UNETLoader":
+            return httpx.Response(200, json={"UNETLoader": {"input": {"required": {"unet_name": [["custom_unet_v2.safetensors"]], "weight_dtype": [["default", "fp8_e4m3fn"]]}}}})
+        if path == "/object_info/CLIPLoader":
+            return httpx.Response(200, json={"CLIPLoader": {"input": {"required": {"clip_name": [["custom_clip.safetensors"]]}}}})
+        if path == "/object_info/VAELoader":
+            return httpx.Response(200, json={"VAELoader": {"input": {"required": {"vae_name": [["custom_vae.safetensors"]]}}}})
+        if path == "/object_info/LoraLoaderModelOnly":
+            return httpx.Response(200, json={"LoraLoaderModelOnly": {"input": {"required": {"lora_name": [["custom_lora.safetensors"]]}}}})
+        if path == "/object_info/KSampler":
+            return httpx.Response(200, json={"KSampler": {"input": {"required": {"sampler_name": [["euler", "dpmpp_2m"]], "scheduler": [["simple", "karras"]]}}}})
+        if path == "/upload/image":
+            uploaded_files.append(f"pet_wallpaper_debug/up-{len(uploaded_files)}.png")
+            return httpx.Response(200, json={"name": f"up-{len(uploaded_files) - 1}.png", "subfolder": "pet_wallpaper_debug"})
+        if path == "/prompt":
+            payload = json.loads(request.content)
+            captured_graphs.append(payload["prompt"])
+            return httpx.Response(200, json={"prompt_id": payload["prompt_id"]})
+        if path.startswith("/history/"):
+            pid = path.rsplit("/", 1)[-1]
+            last_graph = captured_graphs[-1]
+            is_video = last_graph[OUTPUT_NODE]["class_type"] == "SaveVideo"
+            out_name = "out.mp4" if is_video else "out.png"
+            return httpx.Response(
+                200,
+                json={pid: {"status": {"completed": True}, "outputs": {OUTPUT_NODE: {"images": [{"type": "output", "filename": out_name}]}}}},
+            )
+        if path == "/view":
+            fname = request.url.params.get("filename", "")
+            return httpx.Response(200, content=mp4_bytes if fname.endswith(".mp4") else png_bytes)
+        raise AssertionError(f"未预期的 ComfyUI 请求: {request.method} {request.url}")
+
+    app = create_app(_build_test_settings(tmp_path))
+    app.state.debug_runner._comfyui_client = httpx.AsyncClient(transport=httpx.MockTransport(comfy_handler))
+    app.state.debug_runner._owns_comfyui_client = True
+
+    with TestClient(app) as client:
+        token = _unlock(client)
+        headers = {"Authorization": f"Bearer {token}"}
+
+        # 1. 探测 ComfyUI 模型
+        info = client.get("/api/debug/comfyui/info?base_url=http://comfy.local:8188", headers=headers)
+        assert info.status_code == 200
+        info_data = info.json()
+        assert info_data["online"] is True
+        assert info_data["devices"][0]["name"] == "RTX 5090"
+        assert "custom_unet_v2.safetensors" in info_data["models"]["unets"]
+        assert "custom_lora.safetensors" in info_data["models"]["loras"]
+
+        # 2. 提交 ComfyUI 图片生成（修改模型、尺寸、步数、CFG、采样器、Seed、配饰参考图）
+        img_params = {
+            "base_url": "http://comfy.local:8188",
+            "prompt": "自定义生图测试提示词",
+            "auto_prefix_prompt": True,
+            "width": 1024,
+            "height": 1024,
+            "seed": 12345,
+            "steps": 12,
+            "cfg": 2.5,
+            "sampler_name": "dpmpp_2m",
+            "scheduler": "karras",
+            "denoise": 0.85,
+            "unet_name": "custom_unet_v2.safetensors",
+            "weight_dtype": "fp8_e4m3fn",
+            "clip_name": "custom_clip.safetensors",
+            "clip_type": "minimax",
+            "clip_device": "cpu",
+            "vae_name": "custom_vae.safetensors",
+            "flatten_secondary_rgba": True,
+        }
+        submit_img = client.post(
+            "/api/debug/runs",
+            headers=headers,
+            data={
+                "provider": "comfyui",
+                "media_type": "image",
+                "preset_label": "自定义生图",
+                "params_json": json.dumps(img_params),
+                "primary_source": "sample:cat",
+                "secondary_source": "accessory:glasses",
+            },
+        )
+        assert submit_img.status_code == 202
+        img_run = _wait_run_done(client, token, submit_img.json()["run"]["id"])
+        assert img_run["status"] == "ready"
+        assert len(img_run["outputs"]) == 1
+        assert img_run["outputs"][0]["width"] == 512
+
+        # 校验提交给 ComfyUI 的图完全反映自定义参数
+        img_graph = captured_graphs[0]
+        assert img_graph["model"]["inputs"] == {"unet_name": "custom_unet_v2.safetensors", "weight_dtype": "fp8_e4m3fn"}
+        assert img_graph["clip"]["inputs"] == {"clip_name": "custom_clip.safetensors", "type": "minimax", "device": "cpu"}
+        assert img_graph["vae"]["inputs"] == {"vae_name": "custom_vae.safetensors"}
+        assert img_graph["sample"]["inputs"]["steps"] == 12
+        assert img_graph["sample"]["inputs"]["cfg"] == 2.5
+        assert img_graph["sample"]["inputs"]["sampler_name"] == "dpmpp_2m"
+        assert img_graph["sample"]["inputs"]["scheduler"] == "karras"
+        assert img_graph["sample"]["inputs"]["denoise"] == 0.85
+        assert img_graph["sample"]["inputs"]["seed"] == 12345
+        assert img_graph["conditioning"]["inputs"]["width"] == 1024
+        assert img_graph["conditioning"]["inputs"]["images.image_2"] == ["accessory_reference", 0]
+
+        # 校验媒体接口令牌保护（支持 query token 供 <img> 加载）
+        out_url = img_run["outputs"][0]["url"]
+        assert client.get(out_url).status_code == 401
+        assert client.get(f"{out_url}?token={token}").status_code == 200
+
+        # 3. 复用刚生成的调试图作为 ComfyUI 视频首帧，使用不同尾帧且禁用 LoRA
+        output_ref = img_run["outputs"][0]["source_ref"]
+        vid_params = {
+            "base_url": "http://comfy2.local:8189",
+            "prompt": "原地轻轻眨眼摇尾巴",
+            "wrap_timeline": False,
+            "use_same_last_frame": False,
+            "sample_width": 1024,
+            "sample_height": 576,
+            "output_width": 1280,
+            "output_height": 720,
+            "fps": 24,
+            "duration_seconds": 3.0,
+            "model_frames": 73,
+            "seed": 777,
+            "sampler_name": "euler",
+            "sigmas": "1.0, 0.5, 0.0",
+            "upscale_method": "lanczos",
+            "crop": "disabled",
+            "resample_strategy": "uniform",
+            "unet_name": "custom_video_unet.safetensors",
+            "lora_name": "",
+            "lora_strength": 0.5,
+            "clip_name": "custom_clip.safetensors",
+            "vae_name": "custom_vid_vae.safetensors",
+        }
+        submit_vid = client.post(
+            "/api/debug/runs",
+            headers=headers,
+            data={
+                "provider": "comfyui",
+                "media_type": "video",
+                "params_json": json.dumps(vid_params),
+                "primary_source": output_ref,
+                "secondary_source": "sample:dog",
+            },
+        )
+        assert submit_vid.status_code == 202
+        vid_run = _wait_run_done(client, token, submit_vid.json()["run"]["id"])
+        assert vid_run["status"] == "ready"
+        assert vid_run["outputs"][0]["kind"] == "video"
+        assert vid_run["outputs"][0]["fps"] > 0
+
+        vid_graph = captured_graphs[1]
+        assert "lora" not in vid_graph
+        assert vid_graph["guider"]["inputs"]["model"] == ["model", 0]
+        assert vid_graph["conditioning"]["inputs"]["prompt"] == "原地轻轻眨眼摇尾巴"
+        assert vid_graph["conditioning"]["inputs"]["length"] == 73
+        assert vid_graph["conditioning"]["inputs"]["first_frame"] == ["scale_reference", 0]
+        assert vid_graph["conditioning"]["inputs"]["last_frame"] == ["scale_last_reference", 0]
+        assert vid_graph["scale_frames"]["inputs"]["width"] == 1280
+        assert vid_graph["scale_frames"]["inputs"]["upscale_method"] == "lanczos"
+        assert vid_graph["sigmas"]["inputs"]["sigmas"] == "1.0, 0.5, 0.0"
+
+        # 4. 删除历史记录会清理磁盘目录
+        run_dir = tmp_path / "data" / "debug_runs" / img_run["id"]
+        assert run_dir.is_dir()
+        del_resp = client.delete(f"/api/debug/runs/{img_run['id']}", headers=headers)
+        assert del_resp.status_code == 200
+        assert not run_dir.exists()
+
+
+def test_comfyui_custom_workflow_replaces_placeholders(tmp_path: Path):
+    """验证 ComfyUI 高级自定义 Workflow JSON 自动替换 {{PRIMARY_IMAGE}} 占位符。"""
+    captured: list[dict] = []
+    png_bytes = _make_png_bytes(320, 320)
+
+    async def comfy_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/upload/image":
+            return httpx.Response(200, json={"name": "uploaded_custom.png", "subfolder": "pet_wallpaper_debug"})
+        if request.url.path == "/prompt":
+            payload = json.loads(request.content)
+            captured.append(payload["prompt"])
+            return httpx.Response(200, json={"prompt_id": payload["prompt_id"]})
+        if request.url.path.startswith("/history/"):
+            pid = request.url.path.rsplit("/", 1)[-1]
+            return httpx.Response(
+                200,
+                json={pid: {"status": {"completed": True}, "outputs": {"custom_save": {"images": [{"type": "output", "filename": "c.png"}]}}}},
+            )
+        if request.url.path == "/view":
+            return httpx.Response(200, content=png_bytes)
+        raise AssertionError(request.url)
+
+    app = create_app(_build_test_settings(tmp_path))
+    app.state.debug_runner._comfyui_client = httpx.AsyncClient(transport=httpx.MockTransport(comfy_handler))
+    app.state.debug_runner._owns_comfyui_client = True
+
+    with TestClient(app) as client:
+        token = _unlock(client)
+        headers = {"Authorization": f"Bearer {token}"}
+        params = {
+            "prompt": "占位",
+            "custom_workflow": {
+                "load": {"class_type": "LoadImage", "inputs": {"image": "{{PRIMARY_IMAGE}}"}},
+                "custom_save": {"class_type": "SaveImage", "inputs": {"images": ["load", 0]}},
+            },
+        }
+        resp = client.post(
+            "/api/debug/runs",
+            headers=headers,
+            data={"provider": "comfyui", "media_type": "image", "params_json": json.dumps(params), "primary_source": "sample:cat"},
+        )
+        assert resp.status_code == 202
+        run = _wait_run_done(client, token, resp.json()["run"]["id"])
+        assert run["status"] == "ready"
+        assert captured[0]["load"]["inputs"]["image"] == "pet_wallpaper_debug/uploaded_custom.png"
+
+
+def test_kling_image_multi_output_and_video_modes(tmp_path: Path):
+    """验证可灵图片生成多图下载与脱敏请求，以及可灵 4.0/3.0 首尾帧与单首帧视频调试。"""
+    recorded_requests: list[tuple[str, dict]] = []
+    png_bytes = _make_png_bytes(400, 400)
+    mp4_bytes = SAMPLE_MP4.read_bytes()
+
+    async def kling_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "cdn.kling.test":
+            return httpx.Response(200, content=mp4_bytes if request.url.path.endswith(".mp4") else png_bytes)
+        assert request.headers["Authorization"] == "Bearer test-secret-kling-key"
+        if request.method == "POST" and request.url.path == "/v1/images/omni-image":
+            body = json.loads(request.content)
+            recorded_requests.append((request.url.path, body))
+            return httpx.Response(200, json={"code": 0, "data": {"task_id": "kling-img-1"}})
+        if request.method == "GET" and request.url.path == "/v1/images/omni-image/kling-img-1":
+            return httpx.Response(
+                200,
+                json={
+                    "code": 0,
+                    "data": {
+                        "task_status": "succeed",
+                        "task_result": {
+                            "images": [
+                                {"url": "https://cdn.kling.test/out-0.png"},
+                                {"url": "https://cdn.kling.test/out-1.png"},
+                            ]
+                        },
+                    },
+                },
+            )
+        if request.method == "POST" and request.url.path.startswith("/image-to-video/"):
+            body = json.loads(request.content)
+            recorded_requests.append((request.url.path, body))
+            return httpx.Response(200, json={"code": 0, "data": {"id": f"kling-vid-{len(recorded_requests)}"}})
+        if request.method == "GET" and request.url.path == "/tasks":
+            tid = request.url.params["task_ids"]
+            return httpx.Response(
+                200,
+                json={
+                    "code": 0,
+                    "data": [{"id": tid, "status": "succeeded", "outputs": [{"type": "video", "url": "https://cdn.kling.test/v.mp4"}]}],
+                },
+            )
+        raise AssertionError(f"未预期的可灵请求: {request.method} {request.url}")
+
+    app = create_app(_build_test_settings(tmp_path))
+    app.state.debug_runner._kling_client = httpx.AsyncClient(transport=httpx.MockTransport(kling_handler))
+    app.state.debug_runner._owns_kling_client = True
+
+    with TestClient(app) as client:
+        token = _unlock(client)
+        headers = {"Authorization": f"Bearer {token}"}
+
+        # 1. 可灵图片调试（n=2 + extra_payload + 自定义模型与比例）
+        img_resp = client.post(
+            "/api/debug/runs",
+            headers=headers,
+            data={
+                "provider": "kling",
+                "media_type": "image",
+                "params_json": json.dumps({
+                    "prompt": "宠物居中微笑",
+                    "auto_format_prompt": True,
+                    "model_name": "kling-image-o1",
+                    "resolution": "4k",
+                    "aspect_ratio": "1:1",
+                    "n": 2,
+                    "result_type": "single",
+                    "extra_payload": {"custom_flag": True},
+                }),
+                "primary_source": "sample:dog",
+            },
+        )
+        assert img_resp.status_code == 202
+        img_run = _wait_run_done(client, token, img_resp.json()["run"]["id"])
+        assert img_run["status"] == "ready"
+        assert len(img_run["outputs"]) == 2
+        assert recorded_requests[0][1]["model_name"] == "kling-image-o1"
+        assert recorded_requests[0][1]["resolution"] == "4k"
+        assert recorded_requests[0][1]["n"] == 2
+        assert recorded_requests[0][1]["custom_flag"] is True
+        # 验证存储的 request_payload 已对 base64 脱敏
+        stored_img_item = img_run["request_payload"]["body"]["image_list"][0]["image"]
+        assert stored_img_item.startswith("<base64 ")
+
+        # 2. 可灵 4.0 视频调试（首尾同图 + extra_settings）
+        vid4_resp = client.post(
+            "/api/debug/runs",
+            headers=headers,
+            data={
+                "provider": "kling",
+                "media_type": "video",
+                "params_json": json.dumps({
+                    "prompt": "歪头卖萌",
+                    "auto_format_prompt": True,
+                    "model": "kling-4.0",
+                    "resolution": "720p",
+                    "duration": 6,
+                    "last_frame_mode": "same",
+                    "extra_settings": {"cfg_scale": 0.6},
+                }),
+                "primary_source": img_run["outputs"][0]["source_ref"],
+            },
+        )
+        assert vid4_resp.status_code == 202
+        vid4_run = _wait_run_done(client, token, vid4_resp.json()["run"]["id"])
+        assert vid4_run["status"] == "ready"
+        path4, body4 = recorded_requests[1]
+        assert path4 == "/image-to-video/kling-4.0"
+        assert "@start为首帧，@end为尾帧" in body4["contents"][0]["text"]
+        assert body4["contents"][1]["id"] == "start"
+        assert body4["contents"][2]["id"] == "end"
+        assert body4["settings"] == {"duration": 6, "resolution": "720p", "cfg_scale": 0.6}
+
+        # 3. 可灵 3.0 单首帧模式（last_frame_mode="none" + multi_shot=True）
+        vid3_resp = client.post(
+            "/api/debug/runs",
+            headers=headers,
+            data={
+                "provider": "kling",
+                "media_type": "video",
+                "params_json": json.dumps({
+                    "prompt": "向前迈步",
+                    "auto_format_prompt": False,
+                    "model": "kling-3.0",
+                    "resolution": "1080p",
+                    "duration": 5,
+                    "last_frame_mode": "none",
+                    "multi_shot": True,
+                }),
+                "primary_source": "sample:cat",
+            },
+        )
+        assert vid3_resp.status_code == 202
+        vid3_run = _wait_run_done(client, token, vid3_resp.json()["run"]["id"])
+        assert vid3_run["status"] == "ready"
+        path3, body3 = recorded_requests[2]
+        assert path3 == "/image-to-video/kling-3.0"
+        assert body3["contents"][0]["text"] == "向前迈步"
+        assert len(body3["contents"]) == 2  # 仅 prompt + first_frame
+        assert body3["settings"] == {"duration": 5, "resolution": "1080p", "multi_shot": True}
