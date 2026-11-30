@@ -26,6 +26,7 @@ from .debug_runner import (
     ComfyUIVideoParams,
     DebugMediaType,
     DebugProvider,
+    DebugRunConflict,
     DebugRunner,
     KlingImageParams,
     KlingVideoParams,
@@ -33,12 +34,19 @@ from .debug_runner import (
     build_debug_meta,
     build_preset_prompt,
     save_uploaded_debug_image,
+    validate_debug_prompt,
     validate_http_endpoint,
 )
-from .decoration import BACKGROUNDS, THUMBNAILS, Accessory, Background, Decoration, compose_decoration
+from .decoration import BACKGROUNDS, THUMBNAILS, Accessory, Background, Decoration, compose_decoration, styled_video_prompt
 from .generation_settings import GenerationSettings, SettingsAccess, SettingsLogin, default_generation_settings
 from .media import PhotoValidationError, inspect_image, inspect_video, normalize_photo
-from .providers import BaseGenerationProvider
+from .providers import (
+    BaseGenerationProvider,
+    ProviderError,
+    format_kling_image_prompt,
+    format_kling_video_prompt,
+    validate_image_reference_prompt,
+)
 from .worker import GenerationWorker
 
 SESSION_COOKIE = "pet_demo_session"
@@ -336,6 +344,7 @@ def create_app(
     async def lifespan(_app: FastAPI):
         await worker.start()
         try:
+            await runner.start()
             yield
         finally:
             await runner.close()
@@ -525,6 +534,14 @@ def create_app(
             raise HTTPException(422, str(exc)) from exc
 
         run_id = uuid.uuid4().hex
+        try:
+            validate_debug_prompt(
+                validated_params,
+                has_secondary=secondary_file is not None or bool(secondary_source and secondary_source.strip()),
+                run_id=run_id,
+            )
+        except ProviderError as exc:
+            raise HTTPException(422, str(exc)) from exc
         run_dir = config.data_dir / "debug_runs" / run_id
         inputs_dir = run_dir / "inputs"
         input_files: dict[str, dict] = {}
@@ -595,7 +612,10 @@ def create_app(
         """取消运行中的调试任务。"""
         require_settings_token(authorization)
         session_id = resolve_session_id(request)
-        run = await runner.cancel_run(session_id, run_id)
+        try:
+            run = await runner.cancel_run(session_id, run_id)
+        except DebugRunConflict as exc:
+            raise HTTPException(409, str(exc)) from exc
         if not run:
             raise HTTPException(404, "调试任务不存在")
         return {"run": serialize_debug_run(run, session_id)}
@@ -605,7 +625,10 @@ def create_app(
         """删除历史调试记录及对应磁盘文件。"""
         require_settings_token(authorization)
         session_id = resolve_session_id(request)
-        deleted = await runner.delete_run(session_id, run_id)
+        try:
+            deleted = await runner.delete_run(session_id, run_id)
+        except DebugRunConflict as exc:
+            raise HTTPException(409, str(exc)) from exc
         if not deleted:
             raise HTTPException(404, "调试任务不存在")
         return {"deleted_run_id": run_id}
@@ -846,6 +869,11 @@ def create_app(
             }
             if mode == "comfyui":
                 generation_config["comfyui_base_url"] = config.comfyui_base_url
+                if not require_decoration:
+                    try:
+                        validate_image_reference_prompt(generation_config["prompts"]["image"], has_secondary=False)
+                    except ProviderError as exc:
+                        raise HTTPException(422, str(exc)) from exc
             if mode == "kling":
                 generation_config.update(
                     kling_image_model=config.kling_image_model,
@@ -853,6 +881,16 @@ def create_app(
                     kling_video_resolution=config.kling_video_resolution,
                     kling_video_duration=config.kling_video_duration,
                 )
+                # 在任何可灵步骤提交前校验正式链路可能使用的自定义提示词。
+                try:
+                    prompts = generation_config["prompts"]
+                    if not require_decoration:
+                        format_kling_image_prompt(prompts["image"], model_name=config.kling_image_model)
+                    for slot in ("idle", "left", "center", "right"):
+                        prompt = styled_video_prompt(prompts[slot]) if require_decoration else prompts[slot]
+                        format_kling_video_prompt(prompt, model=config.kling_video_model)
+                except ProviderError as exc:
+                    raise HTTPException(422, str(exc)) from exc
 
         try:
             if new_upload_path is not None:

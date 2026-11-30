@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import re
+from typing import Literal
+
 CLIP = "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors"
 DEFAULT_IMAGE_UNET = "minimax_h3_image_pruned_int8_convrot.safetensors"
 DEFAULT_IMAGE_VAE = "minimax_h3_image_vae_fp16.safetensors"
@@ -13,6 +16,21 @@ DEFAULT_VIDEO_SAMPLE_SIZE = (1344, 768)
 FPS = 24
 OUTPUT_NODE = "save"
 
+# 仅改写明确要求首尾共用参考图的指令，保留回到起始姿态等动作要求。
+_FIRST_REFERENCE = r"(?:<\s*Picture\s*1\s*>|Picture\s*1|@start(?![A-Za-z0-9_])|首帧参考图)"
+_LAST_REFERENCE = r"(?:<\s*Picture\s*2\s*>|Picture\s*2|@end(?![A-Za-z0-9_])|尾帧参考图)"
+_SAME_IMAGE = rf"同一[张幅]\s*(?:{_FIRST_REFERENCE}|待机图|参考图片?|图片|图像|图)"
+_FIRST_AND_LAST = (
+    rf"(?:视频)?(?:首尾帧|首帧(?:\s*{_FIRST_REFERENCE})?"
+    rf"\s*(?:与|和|、|及)\s*尾帧(?:\s*{_LAST_REFERENCE})?)"
+)
+_SHARED_FRAME_HEADER_RE = re.compile(r"@start\s*为首帧[，,]\s*@end\s*为尾帧[，,]\s*两者为同一张待机图[。.]?\s*")
+_SHARED_FRAME_DIRECTIVE_RE = re.compile(
+    rf"{_FIRST_AND_LAST}"
+    rf"\s*(?:(?:必须|应当|应|均|都)\s*)?(?:是|为|使用|共用|复用)\s*{_SAME_IMAGE}"
+    rf"|(?:使用|复用)\s*{_SAME_IMAGE}\s*(?:作为|约束)\s*(?:视频)?首尾帧",
+)
+
 
 def _node(class_type: str, **inputs) -> dict:
     return {"class_type": class_type, "inputs": inputs}
@@ -22,6 +40,18 @@ def align_h3_video_frames(frames: int) -> int:
     """将目标帧数向上对齐到 MiniMax H3 合法的 17k+5 序列长度。"""
     target = max(5, int(frames))
     return target + (5 - target % 17) % 17
+
+
+def adapt_video_tail_prompt(prompt: str, mode: Literal["same", "custom", "none"]) -> str:
+    """按尾帧模式修正 prompt 中明确共用首尾参考的指令，返回保留动作描述的原始格式提示词。"""
+    if mode == "same":
+        return prompt
+    prompt = _SHARED_FRAME_HEADER_RE.sub("", prompt)
+    if mode == "custom":
+        directive = "首帧 <Picture 1> 与尾帧 <Picture 2> 分别使用各自的参考图"
+    else:
+        directive = "仅约束首帧 <Picture 1>"
+    return _SHARED_FRAME_DIRECTIVE_RE.sub(directive, prompt)
 
 
 def image_workflow(
@@ -101,6 +131,8 @@ def video_workflow(
     frames = max(1, round(duration_seconds * fps))
     resolved_model_frames = int(model_frames) if model_frames is not None else align_h3_video_frames(frames)
     if wrap_timeline:
+        if last_frame_reference is not None:
+            prompt = adapt_video_tail_prompt(prompt, "custom")
         timeline = (
             "How the reference pictures align with the target video — Picture 1 (from Shot 1) aligns with the "
             f"0.00-second mark; Picture 2 (from Shot 1) aligns with the {(resolved_model_frames - 1) / fps:.2f}-second mark.\n\n"

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import json
 import logging
 import re
 import shutil
@@ -57,6 +58,9 @@ from .providers import (
     normalize_kling_image_refs,
     normalize_kling_video_prompt,
     parse_kling4_task_outputs,
+    validate_image_reference_prompt,
+    validate_kling_prompt_length,
+    validate_kling_video_tail_prompt,
 )
 
 logger = logging.getLogger(__name__)
@@ -228,7 +232,7 @@ class ComfyUIVideoParams(BaseModel):
 class KlingImageParams(BaseModel):
     """可灵图片生成调试参数。"""
 
-    prompt: str = Field(min_length=1, max_length=6000)
+    prompt: str = Field(min_length=1, max_length=50_000)
     auto_format_prompt: bool = True
     model_name: str = Field(default="kling-v3-omni", min_length=1, max_length=120)
     resolution: str = Field(default="2k", min_length=1, max_length=32)
@@ -249,7 +253,7 @@ class KlingImageParams(BaseModel):
 class KlingVideoParams(BaseModel):
     """可灵图生视频调试参数。"""
 
-    prompt: str = Field(min_length=1, max_length=6000)
+    prompt: str = Field(min_length=1, max_length=26_000)
     auto_format_prompt: bool = True
     model: str = Field(default="kling-3.0", min_length=1, max_length=120)
     resolution: str = Field(default="1080p", min_length=1, max_length=32)
@@ -257,6 +261,77 @@ class KlingVideoParams(BaseModel):
     last_frame_mode: Literal["same", "custom", "none"] = "same"
     multi_shot: bool = False
     extra_settings: dict[str, Any] | None = None
+
+    def final_prompt(self) -> str:
+        """按当前模型和尾帧模式校验并返回实际发送的提示词，无需参数。"""
+        if self.auto_format_prompt:
+            return format_kling_video_prompt(
+                self.prompt, model=self.model, last_frame_mode=self.last_frame_mode,
+            )
+        prompt = self.prompt.strip()
+        validate_kling_video_tail_prompt(prompt, self.last_frame_mode)
+        validate_kling_prompt_length(prompt, model=self.model, media_type="video")
+        return prompt
+
+
+def build_debug_kling_image_request(
+    params: KlingImageParams, primary: str, secondary: str | None, run_id: str,
+) -> tuple[str, dict]:
+    """按参数、参考图与任务 ID 构造并校验最终可灵生图接口路径和请求体。"""
+    model = params.model_name
+    is_v4 = model == "kling-4.0"
+    extra = params.extra_payload or {}
+    prompt = params.prompt.strip()
+    if params.auto_format_prompt and ("contents" if is_v4 else "prompt") not in extra:
+        images = extra.get("image_list")
+        has_secondary = len(images) >= 2 if not is_v4 and isinstance(images, list) else secondary is not None
+        prompt = format_kling_image_prompt(prompt, has_accessory=has_secondary, model_name=model)
+    path, payload = build_kling_image_payload(
+        model_name=model, prompt=prompt, primary_b64=primary, secondary_b64=secondary,
+        resolution=params.resolution, aspect_ratio=params.aspect_ratio, n=params.n,
+        result_type=params.result_type, external_task_id=f"dbg-{run_id}",
+    )
+    for key, value in extra.items():
+        if is_v4 and key == "settings" and isinstance(value, dict):
+            payload["settings"].update(value)
+        else:
+            payload[key] = value
+
+    if is_v4:
+        contents = payload.get("contents")
+        if not isinstance(contents, list) or any(not isinstance(entry, dict) for entry in contents):
+            raise ProviderError("可灵生图 contents 必须是对象数组")
+        prompts = [entry.get("text") for entry in contents if entry.get("type") == "prompt"]
+        has_secondary = any(
+            entry.get("id") == "image_2" and entry.get("type") in {"refer_image", "element"} for entry in contents
+        )
+    else:
+        prompts = [payload.get("prompt")]
+        images = payload.get("image_list")
+        has_secondary = isinstance(images, list) and len(images) >= 2
+    for text in prompts:
+        if not isinstance(text, str) or not text.strip():
+            raise ProviderError("可灵生图提示词必须是非空文本")
+        validate_image_reference_prompt(text, has_secondary=has_secondary)
+        validate_kling_prompt_length(text, model=model, media_type="image")
+    return path, payload
+
+
+def validate_debug_prompt(
+    params: ComfyUIImageParams | ComfyUIVideoParams | KlingImageParams | KlingVideoParams, *,
+    has_secondary: bool, run_id: str,
+) -> None:
+    """建任务前按 params、第二图存在情况及 run_id 校验将要发送的提示词，无返回值。"""
+    if isinstance(params, KlingImageParams):
+        build_debug_kling_image_request(params, "primary", "secondary" if has_secondary else None, run_id)
+    elif isinstance(params, KlingVideoParams):
+        params.final_prompt()
+    elif params.custom_workflow:
+        same_frame = isinstance(params, ComfyUIVideoParams) and params.use_same_last_frame
+        if not (has_secondary or same_frame) and "{{SECONDARY_IMAGE}}" in json.dumps(params.custom_workflow):
+            raise ProviderError("自定义工作流引用了第二张图，请选择第二张图或移除占位符")
+    elif isinstance(params, ComfyUIImageParams):
+        validate_image_reference_prompt(params.prompt, has_secondary=has_secondary)
 
 
 class PresetPromptRequest(BaseModel):
@@ -271,6 +346,7 @@ class PresetPromptRequest(BaseModel):
     include_decoration_constraint: bool = True
     model_name: str | None = None
     last_frame_mode: Literal["same", "custom", "none"] = "same"
+    source_prompt: str | None = Field(default=None, min_length=1, max_length=26_000)
 
 
 def build_preset_prompt(
@@ -318,7 +394,8 @@ def build_preset_prompt(
     slot_names = {"idle-video": "待机动画", "left": "左侧交互", "center": "中央交互", "right": "右侧交互"}
     prompt_key = slot_map.get(req.preset, "idle")
     base = species_prompts[prompt_key]
-    prompt = styled_video_prompt(base) if req.include_decoration_constraint else base
+    source_prompt = req.source_prompt or (styled_video_prompt(base) if req.include_decoration_constraint else base)
+    prompt = source_prompt
     if req.provider == "kling":
         prompt = normalize_kling_video_prompt(
             prompt,
@@ -332,6 +409,7 @@ def build_preset_prompt(
     )
     return {
         "prompt": prompt,
+        "source_prompt": source_prompt,  # 保留原文，切换模型时无需反向转换已渲染的文字。
         "recommended_params": recommended,
         "secondary_source": None,
         "preset_label": f"{slot_names.get(req.preset, req.preset)} · {'猫咪' if req.species == 'cat' else '狗狗'}",
@@ -447,6 +525,10 @@ def _extract_choice_list(node_info: dict, input_name: str) -> list[str]:
     return []
 
 
+class DebugRunConflict(Exception):
+    """表示任务当前无法确认取消，调用方应保留任务并继续查询。"""
+
+
 class DebugRunner:
     """管理独立的 ComfyUI 与可灵调试任务队列、远端通信、文件存储与取消控制。"""
 
@@ -466,7 +548,13 @@ class DebugRunner:
         self._owns_kling_client = kling_client is None
         self._tasks: dict[str, asyncio.Task] = {}
 
+    async def start(self) -> None:
+        """启动持久化的未完成任务，无需参数，无返回值。"""
+        for run in self.db.list_incomplete_debug_runs():
+            self.enqueue(run["id"])
+
     async def close(self) -> None:
+        """停止本地执行并保留任务状态供重启恢复，无需参数，无返回值。"""
         tasks = list(self._tasks.values())
         for task in tasks:
             task.cancel()
@@ -613,23 +701,32 @@ class DebugRunner:
         task.add_done_callback(_cleanup)
 
     async def cancel_run(self, session_id: str, run_id: str) -> dict | None:
+        """按会话取消指定任务，返回最新记录，无法确认远端取消时抛出冲突。"""
         run = self.db.get_debug_run(session_id, run_id)
-        if not run:
-            return None
+        if not run or run["status"] not in {"queued", "running"}:
+            return run
+
+        if run["provider"] == "kling" and (run.get("remote_task_id") or run["stage"] == "submitting"):
+            raise DebugRunConflict("可灵任务已进入远端提交或执行阶段，调试台无法取消，任务将继续查询")
+        if run["provider"] == "comfyui" and run.get("remote_task_id"):
+            if run["stage"] == "submitting" and run_id in self._tasks:
+                raise DebugRunConflict("ComfyUI 正在确认任务提交，请稍后取消")
+            await self._cancel_comfyui_prompt(run["endpoint"], run["remote_task_id"])
+            run = self.db.get_debug_run(session_id, run_id)
+            if not run or run["status"] == "ready":
+                return run
+
+        run = self.db.update_debug_run(
+            run_id, status="cancelled", stage="cancelled", error_message="已手动取消调试任务",
+        )
         task = self._tasks.get(run_id)
         if task is not None and not task.done():
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
-
-        if run["status"] in {"queued", "running"}:
-            if run["provider"] == "comfyui" and run.get("remote_task_id") and run.get("endpoint"):
-                await self._cancel_comfyui_prompt(run["endpoint"], run["remote_task_id"])
-            run = self.db.update_debug_run(
-                run_id, status="cancelled", stage="cancelled", error_message="已手动取消调试任务",
-            )
         return run
 
     async def delete_run(self, session_id: str, run_id: str) -> bool:
+        """取消并删除会话下的指定任务及本地文件，返回是否找到并删除任务。"""
         await self.cancel_run(session_id, run_id)
         deleted = self.db.delete_debug_run(session_id, run_id)
         if not deleted:
@@ -638,17 +735,35 @@ class DebugRunner:
         return True
 
     async def _cancel_comfyui_prompt(self, endpoint: str, prompt_id: str) -> None:
+        async def read_queue() -> dict:
+            return await self._comfy_json("GET", f"{endpoint}/queue", timeout=5)
+
         try:
-            resp = await self._comfyui_client.get(f"{endpoint}/queue", timeout=5)
-            if resp.status_code >= 400:
-                return
-            queue = resp.json()
+            queue = await read_queue()
             if prompt_id in _queue_prompt_ids(queue.get("queue_pending")):
-                await self._comfyui_client.post(f"{endpoint}/queue", json={"delete": [prompt_id]}, timeout=5)
+                response = await self._comfyui_client.post(
+                    f"{endpoint}/queue", json={"delete": [prompt_id]}, timeout=5,
+                )
+                response.raise_for_status()
+                queue = await read_queue()
             if prompt_id in _queue_prompt_ids(queue.get("queue_running")):
-                await self._comfyui_client.post(f"{endpoint}/interrupt", json={"prompt_id": prompt_id}, timeout=5)
-        except Exception:
-            logger.warning("取消 ComfyUI 调试任务 %s 失败", prompt_id, exc_info=True)
+                response = await self._comfyui_client.post(
+                    f"{endpoint}/interrupt", json={"prompt_id": prompt_id}, timeout=5,
+                )
+                response.raise_for_status()
+            for _ in range(5):
+                queue = await read_queue()
+                active_ids = _queue_prompt_ids(queue.get("queue_running")) | _queue_prompt_ids(queue.get("queue_pending"))
+                if prompt_id not in active_ids:
+                    history = await self._comfy_json("GET", f"{endpoint}/history/{quote(prompt_id, safe='')}", timeout=5)
+                    status = (history.get(prompt_id) or {}).get("status") or {}
+                    if status.get("completed") and status.get("status_str") == "success":
+                        raise DebugRunConflict("ComfyUI 已完成任务，调试台将继续收取成品")
+                    return
+                await asyncio.sleep(0.3)
+        except (httpx.HTTPError, ProviderError, ValueError) as exc:
+            raise DebugRunConflict("无法确认 ComfyUI 已取消任务，调试台将继续查询") from exc
+        raise DebugRunConflict("ComfyUI 任务仍在队列中，调试台将继续查询")
 
     async def _execute_run(self, run_id: str) -> None:
         started = time.monotonic()
@@ -656,9 +771,10 @@ class DebugRunner:
         if not run or run["status"] not in {"queued", "running"}:
             return
         output_dir = self.settings.data_dir / "debug_runs" / run_id / "outputs"
-        output_dir.mkdir(parents=True, exist_ok=True)
         try:
-            self.db.update_debug_run(run_id, status="running", stage="preparing", progress=10)
+            output_dir.mkdir(parents=True, exist_ok=True)
+            if run["status"] == "queued":
+                self.db.update_debug_run(run_id, status="running", stage="preparing", progress=10)
             if run["provider"] == "comfyui":
                 outputs = await self._run_comfyui(run, output_dir)
             else:
@@ -673,18 +789,6 @@ class DebugRunner:
                 error_message=None,
                 elapsed_ms=elapsed_ms,
             )
-        except asyncio.CancelledError:
-            elapsed_ms = int((time.monotonic() - started) * 1000)
-            latest = self.db.get_debug_run_any(run_id)
-            if latest and latest["status"] not in {"cancelled", "ready"}:
-                self.db.update_debug_run(
-                    run_id,
-                    status="cancelled",
-                    stage="cancelled",
-                    error_message="已取消调试任务",
-                    elapsed_ms=elapsed_ms,
-                )
-            raise
         except (ProviderError, AssetValidationError, ValueError) as exc:
             elapsed_ms = int((time.monotonic() - started) * 1000)
             self.db.update_debug_run(
@@ -776,7 +880,7 @@ class DebugRunner:
         finally:
             tmp.unlink(missing_ok=True)
 
-    async def _run_comfyui(self, run: dict, output_dir: Path) -> list[dict]:
+    async def _submit_comfyui(self, run: dict) -> str:
         run_id = run["id"]
         media_type = run["media_type"]
         raw_params = run["params"]
@@ -806,7 +910,11 @@ class DebugRunner:
 
         prefix = f"pet_wallpaper_debug/{run_id}/{media_type}"
         if params.custom_workflow:
-            placeholder_map = {"{{PRIMARY_IMAGE}}": primary_ref, "{{SECONDARY_IMAGE}}": secondary_ref or primary_ref}
+            placeholder_map = {"{{PRIMARY_IMAGE}}": primary_ref}
+            if secondary_ref is not None:
+                placeholder_map["{{SECONDARY_IMAGE}}"] = secondary_ref
+            elif isinstance(params, ComfyUIVideoParams) and params.use_same_last_frame:
+                placeholder_map["{{SECONDARY_IMAGE}}"] = primary_ref
             graph = _replace_placeholders(copy.deepcopy(params.custom_workflow), placeholder_map)
         elif isinstance(params, ComfyUIImageParams):
             graph = image_workflow(
@@ -877,10 +985,20 @@ class DebugRunner:
         if not isinstance(returned_id, str) or not returned_id:
             raise ProviderError("ComfyUI 提交调试任务后未返回 prompt_id")
         self.db.update_debug_run(run_id, stage="polling", progress=50, remote_task_id=returned_id)
+        return returned_id
 
+    async def _run_comfyui(self, run: dict, output_dir: Path) -> list[dict]:
+        run_id = run["id"]
+        endpoint = run["endpoint"]
+        returned_id = run.get("remote_task_id")
+        if not returned_id:
+            returned_id = await self._submit_comfyui(run)
+        elif run["stage"] == "submitting":
+            self.db.update_debug_run(run_id, stage="polling", progress=50)
+        is_custom = bool(run["params"].get("custom_workflow"))
         deadline = time.monotonic() + self.settings.comfyui_task_timeout
         errors = 0
-        is_video = media_type == "video"
+        is_video = run["media_type"] == "video"
         while time.monotonic() < deadline:
             try:
                 history = await self._comfy_json("GET", f"{endpoint}/history/{quote(returned_id, safe='')}")
@@ -901,7 +1019,7 @@ class DebugRunner:
                     outputs_map = task.get("outputs") or {}
                     candidate_nodes = (
                         [outputs_map[OUTPUT_NODE]]
-                        if OUTPUT_NODE in outputs_map
+                        if not is_custom and OUTPUT_NODE in outputs_map
                         else list(outputs_map.values())
                     )
                     matched: list[dict] = []
@@ -953,13 +1071,13 @@ class DebugRunner:
             text = text.replace(self.settings.kling_api_key, "[已隐藏]")
         return re.sub(r"https?://\S+", "[远端链接]", text)[:240]
 
-    async def _kling_request(self, method: str, path: str, **kwargs) -> dict:
+    async def _kling_request(self, method: str, path: str, *, base_url: str | None = None, **kwargs) -> dict:
         if not self.settings.kling_api_key:
             raise ProviderError("未配置 KLING_API_KEY，无法调用可灵调试接口")
         try:
             resp = await self._kling_client.request(
                 method,
-                self.settings.kling_base_url + path,
+                (base_url or self.settings.kling_base_url) + path,
                 headers={"Authorization": f"Bearer {self.settings.kling_api_key}"},
                 **kwargs,
             )
@@ -1023,7 +1141,7 @@ class DebugRunner:
         finally:
             tmp.unlink(missing_ok=True)
 
-    async def _run_kling(self, run: dict, output_dir: Path) -> list[dict]:
+    async def _submit_kling(self, run: dict) -> str:
         run_id = run["id"]
         media_type = run["media_type"]
         inputs = run["input_files"]
@@ -1037,13 +1155,6 @@ class DebugRunner:
         if media_type == "image":
             params = KlingImageParams.model_validate(run["params"])
             is_v4 = params.model_name == "kling-4.0"
-            final_prompt = (
-                format_kling_image_prompt(
-                    params.prompt, has_accessory=bool(secondary_path), model_name=params.model_name
-                )
-                if params.auto_format_prompt
-                else params.prompt.strip()
-            )
             primary_b64 = await asyncio.to_thread(_encode_kling_image, primary_path)
             secondary_b64 = (
                 await asyncio.to_thread(
@@ -1052,26 +1163,7 @@ class DebugRunner:
                 if secondary_path is not None
                 else None
             )
-            path, payload = build_kling_image_payload(
-                model_name=params.model_name,
-                prompt=final_prompt,
-                primary_b64=primary_b64,
-                secondary_b64=secondary_b64,
-                resolution=params.resolution,
-                aspect_ratio=params.aspect_ratio,
-                n=params.n,
-                result_type=params.result_type,
-                external_task_id=f"dbg-{run_id}",
-            )
-            if params.extra_payload:
-                if is_v4:
-                    for key, value in params.extra_payload.items():
-                        if key == "settings" and isinstance(value, dict):
-                            payload["settings"].update(value)
-                        else:
-                            payload[key] = value
-                else:
-                    payload.update(params.extra_payload)
+            path, payload = build_debug_kling_image_request(params, primary_b64, secondary_b64, run_id)
 
             self.db.update_debug_run(
                 run_id,
@@ -1088,63 +1180,11 @@ class DebugRunner:
             task_id = str(task_id)
             self.db.update_debug_run(run_id, stage="polling", progress=45, remote_task_id=task_id)
 
-            deadline = time.monotonic() + self.settings.kling_task_timeout
-            errors = 0
-            while time.monotonic() < deadline:
-                try:
-                    if is_v4:
-                        polled = await self._kling_request("GET", "/tasks", params={"task_ids": task_id})
-                        state, urls, msg = parse_kling4_task_outputs(
-                            polled.get("data"), task_id, "image", self._safe_kling_message
-                        )
-                    else:
-                        polled = await self._kling_request("GET", f"/v1/images/omni-image/{quote(task_id, safe='')}")
-                        task = polled.get("data")
-                        if not isinstance(task, dict):
-                            raise ProviderError("可灵图片查询结构异常", True)
-                        state = str(task.get("task_status") or "")
-                        msg = self._safe_kling_message(task.get("task_status_msg", ""))
-                        image_items = (task.get("task_result") or {}).get("images") or []
-                        urls = [str(item["url"]) for item in image_items if isinstance(item, dict) and item.get("url")]
-
-                    if state in {"succeed", "succeeded"}:
-                        if not urls:
-                            raise ProviderError("可灵图片任务已完成，但下载地址为空", True)
-                        self.db.update_debug_run(run_id, stage="downloading", progress=85)
-                        results: list[dict] = []
-                        for idx, url in enumerate(urls):
-                            local_path = await self._kling_download("image", url, output_dir / f"output-{idx}")
-                            meta = await asyncio.to_thread(_inspect_debug_image, local_path)
-                            results.append({
-                                "kind": "image",
-                                "filename": local_path.name,
-                                "rel_path": self._rel_path(local_path),
-                                **meta,
-                            })
-                        return results
-                    if state == "failed":
-                        raise ProviderError(msg or "可灵图片生成失败")
-                    if state not in {"submitted", "processing"}:
-                        raise ProviderError(f"可灵返回未知任务状态: {state}", True)
-                    errors = 0
-                except ProviderError as exc:
-                    errors += 1
-                    if not exc.resumable or errors >= 5:
-                        raise
-                await asyncio.sleep(self.settings.kling_poll_seconds)
-            raise ProviderError("等待可灵图片生成超时")
+            return task_id
 
         # Kling 视频生成
         params_v = KlingVideoParams.model_validate(run["params"])
-        final_prompt = (
-            format_kling_video_prompt(
-                params_v.prompt,
-                model=params_v.model,
-                last_frame_mode=params_v.last_frame_mode,
-            )
-            if params_v.auto_format_prompt
-            else params_v.prompt.strip()
-        )
+        final_prompt = params_v.final_prompt()
         encoded_first = await asyncio.to_thread(_encode_kling_image, primary_path)
         first_frame: dict[str, Any] = {"type": "first_frame", "url": encoded_first}
         contents: list[dict[str, Any]] = [{"type": "prompt", "text": final_prompt}, first_frame]
@@ -1188,37 +1228,68 @@ class DebugRunner:
         task_id = str(task_id)
         self.db.update_debug_run(run_id, stage="polling", progress=45, remote_task_id=task_id)
 
+        return task_id
+
+    async def _run_kling(self, run: dict, output_dir: Path) -> list[dict]:
+        run_id = run["id"]
+        media_type = run["media_type"]
+        task_id = run.get("remote_task_id")
+        if not task_id:
+            if run["stage"] == "submitting":
+                raise ProviderError("无法确认重启前是否已提交可灵任务，请先核对可灵控制台")
+            task_id = await self._submit_kling(run)
+            run = self.db.get_debug_run_any(run_id) or run
+        path = run["request_payload"].get("path", "")
+        base_url = run["endpoint"].removesuffix(path) if path else self.settings.kling_base_url
+        is_omni_image = media_type == "image" and run["params"].get("model_name") != "kling-4.0"
+        label = "图片" if media_type == "image" else "视频"
+        inspect = _inspect_debug_image if media_type == "image" else inspect_video
         deadline = time.monotonic() + self.settings.kling_task_timeout
         errors = 0
         while time.monotonic() < deadline:
             try:
-                polled = await self._kling_request("GET", "/tasks", params={"task_ids": task_id})
-                state, urls, msg = parse_kling4_task_outputs(
-                    polled.get("data"), task_id, "video", self._safe_kling_message
-                )
+                if is_omni_image:
+                    polled = await self._kling_request(
+                        "GET", f"/v1/images/omni-image/{quote(task_id, safe='')}", base_url=base_url,
+                    )
+                    task = polled.get("data")
+                    if not isinstance(task, dict):
+                        raise ProviderError("可灵图片查询结构异常", True)
+                    state = str(task.get("task_status") or "")
+                    msg = self._safe_kling_message(task.get("task_status_msg", ""))
+                    images = (task.get("task_result") or {}).get("images") or []
+                    urls = [str(item["url"]) for item in images if isinstance(item, dict) and item.get("url")]
+                else:
+                    polled = await self._kling_request(
+                        "GET", "/tasks", base_url=base_url, params={"task_ids": task_id},
+                    )
+                    state, urls, msg = parse_kling4_task_outputs(
+                        polled.get("data"), task_id, media_type, self._safe_kling_message,
+                    )
+
                 if state in {"succeed", "succeeded"}:
                     if not urls:
-                        raise ProviderError("可灵视频任务已完成，但下载地址为空", True)
+                        raise ProviderError(f"可灵{label}任务已完成，但下载地址为空", True)
                     self.db.update_debug_run(run_id, stage="downloading", progress=85)
-                    results = []
+                    results: list[dict] = []
                     for idx, url in enumerate(urls):
-                        local_path = await self._kling_download("video", url, output_dir / f"output-{idx}")
-                        meta = await asyncio.to_thread(inspect_video, local_path)
+                        local_path = await self._kling_download(media_type, url, output_dir / f"output-{idx}")
+                        meta = await asyncio.to_thread(inspect, local_path)
                         results.append({
-                            "kind": "video",
+                            "kind": media_type,
                             "filename": local_path.name,
                             "rel_path": self._rel_path(local_path),
                             **meta,
                         })
                     return results
                 if state == "failed":
-                    raise ProviderError(msg or "可灵视频生成失败")
+                    raise ProviderError(msg or f"可灵{label}生成失败")
                 if state not in {"submitted", "processing"}:
-                    raise ProviderError(f"可灵返回未知视频状态: {state}", True)
+                    raise ProviderError(f"可灵返回未知{label}任务状态: {state}", True)
                 errors = 0
             except ProviderError as exc:
                 errors += 1
                 if not exc.resumable or errors >= 5:
                     raise
             await asyncio.sleep(self.settings.kling_poll_seconds)
-        raise ProviderError("等待可灵视频生成超时")
+        raise ProviderError(f"等待可灵{label}生成超时")

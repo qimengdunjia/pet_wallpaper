@@ -20,6 +20,7 @@ from urllib.parse import quote, urlparse
 import httpx
 from PIL import Image, ImageOps
 
+from .comfyui_workflows import adapt_video_tail_prompt
 from .config import REPO_ROOT, Settings
 from .decoration import (
     PORTRAIT_IMAGE_SIZE,
@@ -64,8 +65,10 @@ KLING_VIDEO_STAGES = (
 )
 KLING_IMAGE_REFS = ("<<<image_1>>>", "<<<image_2>>>")
 KLING_IMAGE_4_REFS = ("@image_1", "@image_2")
-KLING_PROMPT_MAX_CHARS = 2500
-KLING_4_IMAGE_PROMPT_MAX_CHARS = 6000
+KLING_OMNI_IMAGE_PROMPT_MAX_CHARS = 2500
+KLING_3_VIDEO_PROMPT_MAX_CHARS = 3072
+KLING_4_IMAGE_PROMPT_LIMITS = (50_000, 21_000)  # 英文和非英文字符的配额，混写时按比例合计。
+KLING_4_VIDEO_PROMPT_LIMITS = (26_000, 11_000)
 
 _PICTURE_1_RE = re.compile(r"<\s*Picture\s*1\s*>|(?<![A-Za-z0-9_])Picture\s*1(?![A-Za-z0-9_])")
 _PICTURE_2_RE = re.compile(r"<\s*Picture\s*2\s*>|(?<![A-Za-z0-9_])Picture\s*2(?![A-Za-z0-9_])")
@@ -81,6 +84,10 @@ _LAST_FRAME_REF_RE = re.compile(
 )
 _AT_START_RE = re.compile(r"@start(?![A-Za-z0-9_])")
 _AT_END_RE = re.compile(r"@end(?![A-Za-z0-9_])")
+_SECOND_IMAGE_REF_RE = re.compile(
+    r"(?<![A-Za-z0-9_])Picture\s*2(?![A-Za-z0-9_])|<<<image_2>>>|@image_2(?![A-Za-z0-9_])",
+    re.IGNORECASE,
+)
 
 
 class ProviderError(Exception):
@@ -89,6 +96,39 @@ class ProviderError(Exception):
     def __init__(self, message: str, resumable: bool = False):
         super().__init__(message)
         self.resumable = resumable
+
+
+def validate_image_reference_prompt(prompt: str, *, has_secondary: bool) -> None:
+    """校验 prompt 对第二参考图的引用与 has_secondary 一致，无返回值。"""
+    if not has_secondary and _SECOND_IMAGE_REF_RE.search(prompt):
+        raise ProviderError("提示词引用了第二张参考图，请选择第二张图或移除该引用")
+
+
+def validate_kling_video_tail_prompt(prompt: str, mode: Literal["same", "custom", "none"]) -> None:
+    """校验手动输入的 prompt 与尾帧 mode 匹配，无返回值。"""
+    if mode == "none" and (_PICTURE_2_RE.search(prompt) or _AT_END_RE.search(prompt) or "尾帧参考图" in prompt):
+        raise ProviderError("仅首帧模式无法使用尾帧参考图引用，请调整提示词或切换尾帧模式")
+    if adapt_video_tail_prompt(prompt, mode) != prompt:
+        raise ProviderError("提示词要求首尾共用同一张图，请调整提示词或切换尾帧模式")
+
+
+def validate_kling_prompt_length(prompt: str, *, model: str, media_type: Literal["image", "video"]) -> None:
+    """按可灵 model 和 media_type 校验最终发送的 prompt 长度，无返回值。"""
+    label = "图片" if media_type == "image" else "视频"
+    if model == "kling-4.0":
+        limits = KLING_4_IMAGE_PROMPT_LIMITS if media_type == "image" else KLING_4_VIDEO_PROMPT_LIMITS
+        english_limit, other_limit = limits
+        english_chars = sum(character.isascii() for character in prompt)
+        other_chars = len(prompt) - english_chars
+        if english_chars * other_limit + other_chars * english_limit > english_limit * other_limit:
+            raise ProviderError(
+                f"可灵 4.0 {label}提示词过长（纯英文最多 {english_limit} 字符，"
+                f"非英文最多 {other_limit} 字符，混写按比例计）"
+            )
+        return
+    limit = KLING_OMNI_IMAGE_PROMPT_MAX_CHARS if media_type == "image" else KLING_3_VIDEO_PROMPT_MAX_CHARS
+    if len(prompt) > limit:
+        raise ProviderError(f"可灵{label}提示词（含自动补充文字）不能超过 {limit} 字符")
 
 
 def normalize_kling_image_refs(prompt: str, *, model_name: str = "kling-v3-omni") -> str:
@@ -115,9 +155,8 @@ def format_kling_image_prompt(
     if pet_ref not in prompt:
         prefix = f"{pet_ref} 为宠物参考图，{acc_ref} 为装饰物参考图。" if has_accessory else f"{pet_ref} 为宠物参考图。"
         prompt = prefix + prompt
-    max_chars = KLING_4_IMAGE_PROMPT_MAX_CHARS if is_v4 else KLING_PROMPT_MAX_CHARS
-    if len(prompt) > max_chars:
-        raise ProviderError(f"可灵图片提示词（含参考图占位符）不能超过 {max_chars} 字符")
+    validate_image_reference_prompt(prompt, has_secondary=has_accessory)
+    validate_kling_prompt_length(prompt, model=model_name, media_type="image")
     return prompt
 
 
@@ -210,6 +249,9 @@ def normalize_kling_video_prompt(
     last_frame_mode: Literal["same", "custom", "none"] = "same",
 ) -> str:
     """将视频提示词中的参考帧占位符转换为目标可灵视频模型对应的写法。"""
+    prompt = adapt_video_tail_prompt(prompt, last_frame_mode)
+    if last_frame_mode == "none":
+        prompt = prompt.replace("尾帧参考图", "末尾画面").replace("沿用首尾帧的", "沿用首帧的")
     if model == "kling-4.0":
         if last_frame_mode == "none":
             prompt = _LAST_FRAME_REF_RE.sub("末尾画面", prompt)
@@ -244,17 +286,16 @@ def format_kling_video_prompt(
         prompt += "\n无字幕、无背景音乐、无对话。"
     if model == "kling-4.0":
         if last_frame_mode == "none":
-            if "@start" not in prompt:
+            if not _AT_START_RE.search(prompt):
                 prompt = "@start为首帧。\n" + prompt
-        elif not any(ref in prompt for ref in ("@start", "@end")):
+        elif not (_AT_START_RE.search(prompt) or _AT_END_RE.search(prompt)):
             header = (
                 "@start为首帧，@end为尾帧，两者为同一张待机图。\n"
                 if last_frame_mode == "same"
                 else "@start为首帧，@end为尾帧。\n"
             )
             prompt = header + prompt
-    if len(prompt) > KLING_PROMPT_MAX_CHARS:
-        raise ProviderError(f"可灵视频提示词（含首尾帧和声音要求）不能超过 {KLING_PROMPT_MAX_CHARS} 字符")
+    validate_kling_prompt_length(prompt, model=model, media_type="video")
     return prompt
 
 
@@ -730,7 +771,8 @@ class KlingGenerationProvider(BaseGenerationProvider):
             if candidate.is_file():
                 idle_path = candidate
 
-        image_model = config.get("kling_image_model", self.settings.kling_image_model)
+        # 模型字段加入快照之前，正式生图任务一律使用 Omni 协议。
+        image_model = config.get("kling_image_model", "kling-v3-omni")
         image_refs = KLING_IMAGE_4_REFS if image_model == "kling-4.0" else KLING_IMAGE_REFS
         if idle_path is None:
             await advance(image_stage, 20)

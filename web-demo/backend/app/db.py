@@ -731,6 +731,14 @@ class DemoDatabase:
             ).fetchall()
         return [_row_to_debug_run(r) for r in rows]
 
+    def list_incomplete_debug_runs(self) -> list[dict]:
+        """读取所有待恢复的调试任务，无需参数，按创建时间返回任务列表。"""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM debug_runs WHERE status IN ('queued', 'running') ORDER BY created_at, id"
+            ).fetchall()
+        return [_row_to_debug_run(row) for row in rows]
+
     def update_debug_run(
         self,
         run_id: str,

@@ -269,6 +269,8 @@ describe("DebugStudioView", () => {
     expect(submittedForms[1].primarySource).toBe("debug-output:run-1:0");
     expect(submittedForms[1].params.model).toBe("kling-4.0");
     expect(submittedForms[1].params.duration).toBe(6);
+    // 发送设置中的原始提示词，由后端按当前模型重新组装。
+    expect(submittedForms[1].params.prompt).toBe(mockMeta.prompts.cat.idle);
 
     // 4. 切回可灵生图并选择 kling-4.0，验证下拉选项完整展示及套用预设/提交
     await wrapper.find('[data-testid="debug-media-image"]').trigger("click");
@@ -350,5 +352,49 @@ describe("DebugStudioView", () => {
     );
 
     wrapper.unmount();
+  });
+
+  it("删除后的在途轮询响应无法恢复已删除的记录", async () => {
+    systemState.settingsToken = "mock-only";
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const run = {
+      id: "active", provider: "comfyui", media_type: "image", status: "running", stage: "polling",
+      params: { prompt: "测试" }, inputs: {}, outputs: [], created_at: "2026-11-30T00:00:00Z",
+      updated_at: "2026-11-30T00:00:00Z", elapsed_ms: null, remote_task_id: "remote",
+    };
+    let releasePoll!: (response: Response) => void;
+    const oldPoll = new Promise<Response>((resolve) => { releasePoll = resolve; });
+    const response = (body: unknown) => new Response(JSON.stringify(body));
+    const runUrl = "/api/debug/runs/active";
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/api/debug/meta") return response(mockMeta);
+      if (url === "/api/debug/runs") return response({ runs: [run] });
+      if (url.startsWith("/api/debug/comfyui/info")) return response({ online: false });
+      if (url === runUrl && init?.method === "DELETE") return response({ deleted_run_id: run.id });
+      if (url === runUrl) return oldPoll;
+      throw new Error(url);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const wrapper = mount(DebugStudioView);
+    try {
+      await flushPromises();
+      await vi.advanceTimersByTimeAsync(4000);
+      const pollCalls = () => fetchMock.mock.calls.filter(([url, options]) => url === runUrl && !options?.method);
+      expect(pollCalls()).toHaveLength(1);
+      const row = '[data-testid="debug-run-active"]';
+      await wrapper.get(row).get('button[aria-label="删除记录"]').trigger("click");
+      await flushPromises();
+      expect(wrapper.find(row).exists()).toBe(false);
+      releasePoll(response({ run }));
+      await flushPromises();
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(wrapper.find(row).exists()).toBe(false);
+      expect(pollCalls()).toHaveLength(1);
+    } finally {
+      wrapper.unmount();
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
   });
 });

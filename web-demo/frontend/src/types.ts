@@ -329,6 +329,7 @@ export interface DebugRun {
 
 export interface PresetPromptResponse {
   prompt: string;
+  source_prompt?: string; // 视频预设的原始提示词，用于按当前模型重新组装。
   recommended_params: Record<string, unknown>;
   secondary_source: string | null;
   preset_label: string;

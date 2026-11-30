@@ -274,6 +274,8 @@ def test_kling_debug_meta_presets_and_submission_normalize_picture_refs(tmp_path
         ).json()
         assert "@start" in kling4_first_only["prompt"]
         assert "@end" not in kling4_first_only["prompt"]
+        assert "均为同一张" not in kling4_first_only["prompt"]
+        assert comfy_video_prompt in kling4_first_only["source_prompt"]
 
         # 3. 直接带 <Picture 1> 提交给可灵 4.0 / 3.0 视频时，实际发送的请求体会转换掉 <>
         for model_name in ("kling-4.0", "kling-3.0"):
@@ -486,7 +488,7 @@ def test_comfyui_probe_and_image_to_video_custom_params_flow(tmp_path: Path):
 
 
 def test_comfyui_custom_workflow_replaces_placeholders(tmp_path: Path):
-    """验证 ComfyUI 高级自定义 Workflow JSON 自动替换 {{PRIMARY_IMAGE}} 占位符。"""
+    """验证自定义工作流替换参考图占位符，并从自定义输出节点读取成品。"""
     captured: list[dict] = []
     png_bytes = _make_png_bytes(320, 320)
 
@@ -501,9 +503,13 @@ def test_comfyui_custom_workflow_replaces_placeholders(tmp_path: Path):
             pid = request.url.path.rsplit("/", 1)[-1]
             return httpx.Response(
                 200,
-                json={pid: {"status": {"completed": True}, "outputs": {"custom_save": {"images": [{"type": "output", "filename": "c.png"}]}}}},
+                json={pid: {"status": {"completed": True}, "outputs": {
+                    OUTPUT_NODE: {"videos": [{"type": "output", "filename": "other.mp4"}]},
+                    "custom_save": {"images": [{"type": "output", "filename": "c.png"}]},
+                }}},
             )
         if request.url.path == "/view":
+            assert request.url.params["filename"] == "c.png"
             return httpx.Response(200, content=png_bytes)
         raise AssertionError(request.url)
 
@@ -518,6 +524,7 @@ def test_comfyui_custom_workflow_replaces_placeholders(tmp_path: Path):
             "prompt": "占位",
             "custom_workflow": {
                 "load": {"class_type": "LoadImage", "inputs": {"image": "{{PRIMARY_IMAGE}}"}},
+                OUTPUT_NODE: {"class_type": "SaveVideo", "inputs": {}},
                 "custom_save": {"class_type": "SaveImage", "inputs": {"images": ["load", 0]}},
             },
         }
@@ -530,6 +537,136 @@ def test_comfyui_custom_workflow_replaces_placeholders(tmp_path: Path):
         run = _wait_run_done(client, token, resp.json()["run"]["id"])
         assert run["status"] == "ready"
         assert captured[0]["load"]["inputs"]["image"] == "pet_wallpaper_debug/uploaded_custom.png"
+
+
+@pytest.mark.parametrize("provider", ["comfyui", "kling"])
+def test_debug_restart_keeps_remote_task_and_rejects_unconfirmed_cancel(tmp_path: Path, provider: str):
+    """校验两个供应商在取消未确认时仍轮询，重启后继续查询原 ID，成品可取回且未重新发单。"""
+    settings = _build_test_settings(tmp_path)
+    requests: list[tuple[str, str]] = []
+    ready = False
+    task_id = "remote-debug-task"
+
+    async def handle(request: httpx.Request) -> httpx.Response:
+        method, path = request.method, request.url.path
+        requests.append((method, path))
+        if path == "/upload/image":
+            return httpx.Response(200, json={"name": "reference.jpg"})
+        if path == "/prompt":
+            return httpx.Response(200, json={"prompt_id": task_id})
+        if path == "/history/" + task_id:
+            if not ready:
+                return httpx.Response(200, json={})
+            return httpx.Response(200, json={task_id: {
+                "status": {"completed": True, "status_str": "success"},
+                "outputs": {OUTPUT_NODE: {"images": [{"type": "output", "filename": "out.png"}]}},
+            }})
+        if path == "/queue":
+            if method == "GET":
+                return httpx.Response(200, json={"queue_running": [], "queue_pending": [[0, task_id]]})
+            return httpx.Response(503)
+        if path == "/image-generation/kling-4.0":
+            return httpx.Response(200, json={"code": 0, "data": {"id": task_id}})
+        if path == "/tasks":
+            assert request.url.params["task_ids"] == task_id
+            task = {"id": task_id, "status": "processing"}
+            if ready:
+                task.update(status="succeeded", outputs=[{"type": "image", "url": "https://cdn.kling.test/out.png"}])
+            return httpx.Response(200, json={"code": 0, "data": [task]})
+        if path in {"/view", "/out.png"}:
+            return httpx.Response(200, content=_make_png_bytes(320, 320))
+        raise AssertionError((method, path))
+
+    def make_app():
+        app = create_app(settings)
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handle))
+        if provider == "kling":
+            app.state.debug_runner._kling_client = client
+        else:
+            app.state.debug_runner._comfyui_client = client
+        return app
+
+    with TestClient(make_app()) as client:
+        headers = {"Authorization": f"Bearer {_unlock(client)}"}
+        submitted = client.post("/api/debug/runs", headers=headers, data={
+            "provider": provider, "media_type": "image", "primary_source": "sample:cat",
+            "params_json": json.dumps({"prompt": "展现正面姿态", "model_name": "kling-4.0"}),
+        })
+        assert submitted.status_code == 202
+        run_id = submitted.json()["run"]["id"]
+        run_url = f"/api/debug/runs/{run_id}"
+        for _ in range(100):
+            if client.get(run_url, headers=headers).json()["run"]["remote_task_id"] == task_id:
+                break
+            time.sleep(0.02)
+        else:
+            pytest.fail("模拟任务未取得远端 ID")
+        assert client.post(f"{run_url}/cancel", headers=headers).status_code == 409
+        if provider == "kling":
+            assert client.delete(run_url, headers=headers).status_code == 409
+        assert client.get(run_url, headers=headers).json()["run"]["status"] == "running"
+
+    ready = True
+    requests.clear()
+    restarted_app = make_app()
+    if provider == "kling":
+        db = restarted_app.state.db
+        db.create_debug_run(
+            run_id="unknown", session_id="default", provider="kling", media_type="image",
+            preset_label="", endpoint=settings.kling_base_url, params={}, input_files={},
+        )
+        db.update_debug_run("unknown", status="running", stage="submitting")
+    with TestClient(restarted_app) as client:
+        token = _unlock(client)
+        resumed = _wait_run_done(client, token, run_id)
+        assert resumed["remote_task_id"] == task_id
+        assert resumed["status"] == "ready" and len(resumed["outputs"]) == 1
+        if provider == "kling":
+            unknown = _wait_run_done(client, token, "unknown")
+            assert unknown["status"] == "failed" and "核对可灵控制台" in unknown["error_message"]
+    assert requests and all(method == "GET" for method, _ in requests)
+
+
+def test_debug_rejects_missing_references_and_overlong_final_prompt_before_enqueue(tmp_path: Path):
+    """确认去掉配饰后两个分支都在入队前拒绝悬空引用，可灵按最终发送文本校验长度。"""
+    app = create_app(_build_test_settings(tmp_path))
+    with TestClient(app) as client:
+        headers = {"Authorization": f"Bearer {_unlock(client)}"}
+        for provider, model, ref in (
+            ("comfyui", "", "<Picture 2>"),
+            ("kling", "kling-v3-omni", "<<<image_2>>>"),
+            ("kling", "kling-4.0", "@image_2"),
+        ):
+            response = client.post("/api/debug/runs", headers=headers, data={
+                "provider": provider, "media_type": "image", "primary_source": "sample:cat",
+                "params_json": json.dumps({"prompt": f"戴上{ref}中的配饰", "model_name": model}),
+            })
+            assert response.status_code == 422 and "第二张参考图" in response.json()["detail"]
+
+        for auto_format in (False, True):
+            response = client.post("/api/debug/runs", headers=headers, data={
+                "provider": "kling", "media_type": "video", "primary_source": "sample:cat",
+                "params_json": json.dumps({
+                    "prompt": "猫" * (3072 if auto_format else 3073),
+                    "model": "kling-3.0", "auto_format_prompt": auto_format,
+                }),
+            })
+            assert response.status_code == 422 and "3072" in response.json()["detail"]
+        for params, expected_message in (
+            ({"prompt": "回到 @end 的姿态", "auto_format_prompt": False}, "尾帧参考图"),
+            ({"prompt": "猫" * 11_000}, "提示词过长"),
+        ):
+            response = client.post("/api/debug/runs", headers=headers, data={
+                "provider": "kling", "media_type": "video", "primary_source": "sample:cat",
+                "params_json": json.dumps({"model": "kling-4.0", "last_frame_mode": "none", **params}),
+            })
+            assert response.status_code == 422 and expected_message in response.json()["detail"]
+        override_response = client.post("/api/debug/runs", headers=headers, data={
+            "provider": "kling", "media_type": "image", "primary_source": "sample:cat",
+            "params_json": json.dumps({"prompt": "宠物照片", "extra_payload": {"prompt": "猫" * 2501}}),
+        })
+        assert override_response.status_code == 422 and "2500" in override_response.json()["detail"]
+        assert client.get("/api/debug/runs", headers=headers).json() == {"runs": []}
 
 
 def test_kling_image_multi_output_and_video_modes(tmp_path: Path):

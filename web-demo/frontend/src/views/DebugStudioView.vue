@@ -61,8 +61,8 @@ const presetAccessory = ref<DecorationAccessory>("none");
 const includeDecorationConstraint = ref(true);
 const activePresetLabel = ref("");
 const applyingPreset = ref(false);
-const lastAppliedPreset = ref<{
-  provider: DebugProvider;
+interface AppliedKlingPreset {
+  provider: "kling";
   media_type: DebugMediaType;
   preset: DebugPreset;
   species: Species;
@@ -70,7 +70,11 @@ const lastAppliedPreset = ref<{
   accessory: DecorationAccessory;
   include_decoration_constraint: boolean;
   prompt: string;
-} | null>(null);
+  source_prompt?: string; // 保存原文，避免将 3.0 展示用的自然语言再次当作源模板。
+  model_name: string;
+  last_frame_mode?: KlingVideoParams["last_frame_mode"];
+}
+const appliedKlingPresets = reactive<Partial<Record<DebugMediaType, AppliedKlingPreset>>>({});
 let presetSyncSeq = 0;
 
 const comfyImage = reactive<ComfyUIImageParams>({
@@ -170,6 +174,9 @@ const payloadExpanded = ref(false);
 const videoLoop = ref(true);
 
 let pollTimer: number | null = null;
+let polling = false;
+let pollEpoch = 0; // 停止或重新启动轮询后，丢弃之前的在途响应。
+let studioActive = true;
 
 const isUnlocked = computed(() => Boolean(systemState.settingsToken && meta.value));
 
@@ -193,6 +200,12 @@ const activePrompt = computed({
       klingVideo.prompt = val;
     }
   },
+});
+
+const promptGuide = computed(() => {
+  if (provider.value !== "kling") return "";
+  if (mediaType.value === "image") return klingImage.model_name === "kling-4.0" ? "" : " / 上限 2500";
+  return klingVideo.model === "kling-4.0" ? "" : " / 建议 ≤ 2500";
 });
 
 const showSecondaryPicker = computed(() => {
@@ -362,6 +375,13 @@ function applyDefaultsFromMeta(data: DebugMeta) {
   Object.assign(comfyVideo, data.comfyui.video_defaults);
   Object.assign(klingImage, data.kling.image_defaults);
   Object.assign(klingVideo, data.kling.video_defaults);
+  delete appliedKlingPresets.image;
+  appliedKlingPresets.video = {
+    provider: "kling", media_type: "video", preset: "idle-video", species: "cat",
+    background: "blue", accessory: "none", include_decoration_constraint: false,
+    prompt: klingVideo.prompt, source_prompt: data.prompts.cat.idle,
+    model_name: klingVideo.model, last_frame_mode: klingVideo.last_frame_mode,
+  };
 
   if (!imagePrimary.source && !imagePrimary.file && data.samples.length > 0) {
     const first = data.samples[0];
@@ -459,24 +479,23 @@ async function applyPreset() {
     accessory: presetAccessory.value,
     include_decoration_constraint: includeDecorationConstraint.value,
   };
+  const modelName = baseRequest.media_type === "image" ? klingImage.model_name : klingVideo.model;
+  const tailMode = baseRequest.media_type === "video" ? klingVideo.last_frame_mode : undefined;
   try {
     const res = await fetchDebugPresetPrompt(systemState.settingsToken, {
       ...baseRequest,
-      model_name:
-        baseRequest.provider === "kling"
-          ? baseRequest.media_type === "image"
-            ? klingImage.model_name
-            : klingVideo.model
-          : undefined,
-      last_frame_mode:
-        baseRequest.provider === "kling" && baseRequest.media_type === "video"
-          ? klingVideo.last_frame_mode
-          : undefined,
+      model_name: baseRequest.provider === "kling" ? modelName : undefined,
+      last_frame_mode: baseRequest.provider === "kling" ? tailMode : undefined,
     });
     if (seq !== presetSyncSeq) return;
     setPromptForTarget(baseRequest.provider, baseRequest.media_type, res.prompt);
     activePresetLabel.value = res.preset_label;
-    lastAppliedPreset.value = { ...baseRequest, prompt: res.prompt };
+    if (baseRequest.provider === "kling") {
+      appliedKlingPresets[baseRequest.media_type] = {
+        ...baseRequest, provider: "kling", prompt: res.prompt, source_prompt: res.source_prompt,
+        model_name: modelName, last_frame_mode: tailMode,
+      };
+    }
 
     const rec = res.recommended_params || {};
     if (baseRequest.provider === "comfyui" && baseRequest.media_type === "image") {
@@ -509,6 +528,7 @@ async function applyPreset() {
     }
   } finally {
     applyingPreset.value = false;
+    void syncKlingPresetPromptOnModelChange();
   }
 }
 
@@ -599,8 +619,13 @@ async function handleSubmit() {
         extra_payload: parseOptionalJson(klingImageExtraJson.value, "附加请求参数 JSON"),
       };
     } else {
+      const preset = appliedKlingPresets.video;
+      const source = klingVideo.auto_format_prompt && preset?.prompt === klingVideo.prompt
+        ? preset.source_prompt
+        : undefined;
       paramsPayload = {
         ...klingVideo,
+        prompt: source ?? klingVideo.prompt,
         extra_settings: parseOptionalJson(klingVideoExtraJson.value, "附加视频设置 JSON"),
       };
     }
@@ -659,7 +684,8 @@ async function handleCancelRun(run: DebugRun) {
   try {
     const updated = await cancelDebugRun(systemState.settingsToken, run.id);
     replaceRunInList(updated);
-    showToast("已取消调试任务", "warning", 2200);
+    if (updated.status === "cancelled") showToast("已取消调试任务", "warning", 2200);
+    else showToast("任务已结束", "info", 2200);
   } catch (err) {
     if (!handleAuthExpired(err)) {
       showToast(err instanceof Error ? err.message : "取消任务失败", "error");
@@ -667,14 +693,16 @@ async function handleCancelRun(run: DebugRun) {
   }
 }
 
+function removeRunFromList(runId: string) {
+  runs.value = runs.value.filter((item) => item.id !== runId);
+  if (selectedRunId.value === runId) selectedRunId.value = runs.value[0]?.id ?? null;
+}
+
 async function handleDeleteRun(run: DebugRun) {
   if (!systemState.settingsToken) return;
   try {
     await deleteDebugRun(systemState.settingsToken, run.id);
-    runs.value = runs.value.filter((item) => item.id !== run.id);
-    if (selectedRunId.value === run.id) {
-      selectedRunId.value = runs.value[0]?.id ?? null;
-    }
+    removeRunFromList(run.id);
     showToast("已删除该调试记录", "info", 1800);
   } catch (err) {
     if (!handleAuthExpired(err)) {
@@ -725,6 +753,10 @@ function restoreRunToForm(run: DebugRun) {
   mediaType.value = run.media_type;
   activePresetLabel.value = run.preset_label || "";
   const p = run.params || {};
+  if (run.provider === "kling") {
+    delete appliedKlingPresets[run.media_type];
+    presetSyncSeq += 1;
+  }
 
   if (run.provider === "comfyui" && run.media_type === "image") {
     const { custom_workflow, ...rest } = p as Record<string, unknown>;
@@ -778,87 +810,90 @@ async function copyJson(data: unknown) {
 
 function replaceRunInList(updated: DebugRun) {
   const idx = runs.value.findIndex((item) => item.id === updated.id);
-  if (idx >= 0) {
-    runs.value.splice(idx, 1, updated);
-  } else {
-    runs.value.unshift(updated);
-  }
+  if (idx >= 0) runs.value.splice(idx, 1, updated);
+}
+
+function isActiveRun(run: DebugRun) {
+  return run.status === "queued" || run.status === "running";
+}
+
+function isKlingRemoteRun(run: DebugRun) {
+  return run.provider === "kling" && (Boolean(run.remote_task_id) || run.stage === "submitting");
 }
 
 function ensurePolling() {
-  const hasActive = runs.value.some((r) => r.status === "queued" || r.status === "running");
-  if (!hasActive) {
-    stopPolling();
-    return;
-  }
-  if (pollTimer !== null) return;
-  pollTimer = window.setInterval(async () => {
+  if (!studioActive || polling || !runs.value.some(isActiveRun)) return;
+  polling = true;
+  const epoch = ++pollEpoch;
+  const poll = async () => {
+    pollTimer = null;
     const token = systemState.settingsToken;
     if (!token) {
       stopPolling();
       return;
     }
-    const active = runs.value.filter((r) => r.status === "queued" || r.status === "running");
-    if (active.length === 0) {
-      stopPolling();
-      return;
-    }
+    const active = runs.value.filter(isActiveRun);
     for (const item of active) {
       try {
         const latest = await fetchDebugRun(token, item.id);
-        replaceRunInList(latest);
+        if (epoch !== pollEpoch) return;
+        if (runs.value.some((run) => run.id === item.id && isActiveRun(run))) replaceRunInList(latest);
       } catch (err) {
+        if (epoch !== pollEpoch) return;
         if (handleAuthExpired(err)) return;
+        if (err instanceof ApiError && err.status === 404) removeRunFromList(item.id);
       }
     }
-    if (!runs.value.some((r) => r.status === "queued" || r.status === "running")) {
-      stopPolling();
-    }
-  }, 2000);
+    if (runs.value.some(isActiveRun)) pollTimer = window.setTimeout(poll, 2000);
+    else stopPolling();
+  };
+  pollTimer = window.setTimeout(poll, 2000);
 }
 
 function stopPolling() {
+  pollEpoch += 1;
+  polling = false;
   if (pollTimer !== null) {
-    window.clearInterval(pollTimer);
+    window.clearTimeout(pollTimer);
     pollTimer = null;
   }
 }
 
 async function syncKlingPresetPromptOnModelChange() {
   if (!systemState.settingsToken || applyingPreset.value || provider.value !== "kling") return;
-  const last = lastAppliedPreset.value;
-  if (!last || last.provider !== "kling" || last.media_type !== mediaType.value) return;
+  const targetMedia = mediaType.value;
+  const last = appliedKlingPresets[targetMedia];
+  if (!last) return;
   if (activePrompt.value !== last.prompt) return;
 
+  const modelName = targetMedia === "image" ? klingImage.model_name : klingVideo.model;
+  const tailMode = targetMedia === "video" ? klingVideo.last_frame_mode : undefined;
+  if (last.model_name === modelName && last.last_frame_mode === tailMode) return;
   const seq = ++presetSyncSeq;
-  const targetMedia = mediaType.value;
   const targetPromptBefore = last.prompt;
-  const baseRequest = {
-    provider: last.provider,
-    media_type: last.media_type,
-    preset: last.preset,
-    species: last.species,
-    background: last.background,
-    accessory: last.accessory,
-    include_decoration_constraint: last.include_decoration_constraint,
-  };
   try {
     const res = await fetchDebugPresetPrompt(systemState.settingsToken, {
-      ...baseRequest,
-      model_name: targetMedia === "image" ? klingImage.model_name : klingVideo.model,
-      last_frame_mode: targetMedia === "video" ? klingVideo.last_frame_mode : undefined,
+      provider: last.provider, media_type: last.media_type, preset: last.preset,
+      species: last.species, background: last.background, accessory: last.accessory,
+      include_decoration_constraint: last.include_decoration_constraint,
+      source_prompt: last.source_prompt, model_name: modelName, last_frame_mode: tailMode,
     });
     if (seq !== presetSyncSeq || provider.value !== "kling" || mediaType.value !== targetMedia) return;
+    if (targetMedia === "image" ? klingImage.model_name !== modelName
+      : klingVideo.model !== modelName || klingVideo.last_frame_mode !== tailMode) return;
     if (activePrompt.value !== targetPromptBefore) return;
     setPromptForTarget("kling", targetMedia, res.prompt);
-    lastAppliedPreset.value = { ...baseRequest, prompt: res.prompt };
+    appliedKlingPresets[targetMedia] = {
+      ...last, prompt: res.prompt, source_prompt: res.source_prompt ?? last.source_prompt,
+      model_name: modelName, last_frame_mode: tailMode,
+    };
   } catch (err) {
     handleAuthExpired(err);
   }
 }
 
 watch(
-  () => [klingImage.model_name, klingVideo.model, klingVideo.last_frame_mode],
+  () => [provider.value, mediaType.value, klingImage.model_name, klingVideo.model, klingVideo.last_frame_mode],
   () => {
     void syncKlingPresetPromptOnModelChange();
   },
@@ -879,6 +914,7 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  studioActive = false;
   stopPolling();
   revokeAllObjectUrls();
 });
@@ -1236,9 +1272,9 @@ onBeforeUnmount(() => {
               <h2>提示词 (Prompt)</h2>
               <span
                 class="char-counter"
-                :class="{ warn: provider === 'kling' && activePrompt.length > 2500 }"
+                :class="{ warn: promptGuide && activePrompt.length > 2500 }"
               >
-                {{ activePrompt.length }} 字{{ provider === "kling" ? " / 建议 ≤ 2500" : "" }}
+                {{ activePrompt.length }} 字{{ promptGuide }}
               </span>
             </div>
             <textarea
@@ -1709,13 +1745,14 @@ onBeforeUnmount(() => {
                   {{ statusText(selectedRun.status) }}
                 </span>
                 <button
-                  v-if="selectedRun.status === 'queued' || selectedRun.status === 'running'"
+                  v-if="isActiveRun(selectedRun)"
                   class="btn btn-danger btn-sm"
                   type="button"
                   data-testid="debug-cancel-btn"
+                  :disabled="isKlingRemoteRun(selectedRun)"
                   @click="handleCancelRun(selectedRun)"
                 >
-                  取消任务
+                  {{ isKlingRemoteRun(selectedRun) ? "远端任务无法取消" : "取消任务" }}
                 </button>
                 <button
                   class="btn btn-soft btn-sm"
@@ -1894,6 +1931,7 @@ onBeforeUnmount(() => {
                   type="button"
                   title="删除记录"
                   aria-label="删除记录"
+                  :disabled="isActiveRun(item) && isKlingRemoteRun(item)"
                   @click.stop="handleDeleteRun(item)"
                 >
                   ×

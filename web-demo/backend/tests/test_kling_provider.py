@@ -35,6 +35,7 @@ from app.providers import (
     _encode_kling_image,
     format_kling_image_prompt,
     format_kling_video_prompt,
+    validate_kling_prompt_length,
 )
 
 KEYS = ("idle", "left", "center", "right")
@@ -120,11 +121,18 @@ def test_prompt_formatting_normalizes_references_and_enforces_final_length():
         assert format_kling_video_prompt(text, model="kling-4.0") == text
     exact_image = IMAGE_REFS[0] + "猫" * (2500 - len(IMAGE_REFS[0]))
     assert format_kling_image_prompt(exact_image) == exact_image
-    assert len(format_kling_video_prompt("猫" * (2500 - len(FRAME_HEADER) - len(SILENT)), model="kling-4.0")) == 2500
     with pytest.raises(ProviderError, match="图片提示词.*2500"):
         format_kling_image_prompt("猫" * 2500)
-    with pytest.raises(ProviderError, match="视频提示词.*2500"):
-        format_kling_video_prompt("猫" * 2500, model="kling-4.0")
+    assert len(format_kling_video_prompt("猫" * (3072 - len(SILENT)), model="kling-3.0")) == 3072
+    with pytest.raises(ProviderError, match="视频提示词.*3072"):
+        format_kling_video_prompt("猫" * 3072, model="kling-3.0")
+    assert len(format_kling_video_prompt("猫" * 3072, model="kling-4.0")) > 3072
+    mixed_limit = "a" * 13_000 + "猫" * 5_500
+    validate_kling_prompt_length(mixed_limit, model="kling-4.0", media_type="video")
+    with pytest.raises(ProviderError, match="视频提示词过长"):
+        validate_kling_prompt_length(mixed_limit + "猫", model="kling-4.0", media_type="video")
+    with pytest.raises(ProviderError, match="视频提示词过长"):
+        format_kling_video_prompt("猫" * 11_000, model="kling-4.0")
 
     assert format_kling_image_prompt(
         "  对比 <Picture 1> 和 <<<image_2>>>。  ", has_accessory=True, model_name="kling-4.0",
@@ -165,6 +173,14 @@ def test_prompt_formatting_normalizes_references_and_enforces_final_length():
     assert format_kling_video_prompt(
         "@start为首帧，@end为尾帧。从 @start 到 @end。保持静音。", model="kling-3.0", last_frame_mode="same",
     ) == "首帧参考图为首帧，尾帧参考图为尾帧。从 首帧参考图 到 尾帧参考图。保持静音。"
+
+    shared = "首帧 <Picture 1> 和尾帧 <Picture 2> 必须是同一张参考图。向右探头后按 <Picture 2> 恢复姿态。"
+    custom = format_kling_video_prompt(shared, model="kling-4.0", last_frame_mode="custom")
+    assert "分别使用各自的参考图" in custom and "按 @end 恢复姿态" in custom
+    assert "同一张参考图" not in custom
+    first_only = format_kling_video_prompt(shared, model="kling-4.0", last_frame_mode="none")
+    assert "仅约束首帧 @start" in first_only and "向右探头" in first_only
+    assert "@end" not in first_only and "同一张参考图" not in first_only
 
 
 @pytest.mark.parametrize("asset, size", [
@@ -664,3 +680,31 @@ def test_staged_generation_with_kling_image_4_0(kling_stub: tuple[Settings, _Kli
             "settings": {"result_type": "single", "resolution": "2k", "aspect_ratio": "16:9", "n": 1},
         },
     )
+
+
+def test_legacy_kling_portrait_resumes_with_omni_protocol(
+    kling_stub: tuple[Settings, _KlingStub], tmp_path: Path,
+):
+    """旧任务缺少生图模型字段时，即使服务默认值改为 4.0，也使用原 Omni 任务 ID 恢复。"""
+    settings, stub = kling_stub
+    settings = replace(settings, kling_image_model="kling-4.0")
+
+    async def no_op(*args):
+        pass
+
+    async def resume():
+        async with AsyncClient(transport=httpx.MockTransport(stub.api)) as client:
+            provider = KlingGenerationProvider(settings, client)
+            portrait, _ = await provider.generate(
+                {
+                    "id": "old-job", "portrait_only": True, "generation_config": {"prompts": {}},
+                    "remote_tasks": {"portrait": {"provider_id": "portrait", "state": "running"}},
+                },
+                {"species": "cat"}, tmp_path / "resumed", no_op, no_op,
+            )
+            assert portrait.read_bytes() == stub.portrait
+
+    asyncio.run(resume())
+    assert [(req.method, req.url.path) for req in stub.requests] == [
+        ("GET", "/v1/images/omni-image/portrait"),
+    ]
