@@ -83,11 +83,6 @@ CREATE TABLE IF NOT EXISTS current_wallpapers (
     updated_at TEXT NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS generation_settings (
-    id INTEGER PRIMARY KEY CHECK (id = 1),
-    settings_json TEXT NOT NULL
-);
-
 CREATE TABLE IF NOT EXISTS debug_runs (
     id TEXT PRIMARY KEY,
     session_id TEXT NOT NULL,
@@ -222,21 +217,6 @@ class DemoDatabase:
             ):
                 if name not in job_columns:
                     self._conn.execute(f"ALTER TABLE generation_jobs ADD COLUMN {name} {definition}")
-
-    def get_generation_settings(self) -> dict | None:
-        """读取管理员保存的生成设置；尚未保存时返回 None。"""
-        with self._lock:
-            row = self._conn.execute("SELECT settings_json FROM generation_settings WHERE id = 1").fetchone()
-        return json.loads(row["settings_json"]) if row else None
-
-    def save_generation_settings(self, settings: dict) -> None:
-        """将已校验的生成设置整体写入 SQLite，无返回值。"""
-        with self._lock, self._conn:
-            self._conn.execute(
-                "INSERT INTO generation_settings (id, settings_json) VALUES (1, ?) "
-                "ON CONFLICT(id) DO UPDATE SET settings_json = excluded.settings_json",
-                (json.dumps(settings, ensure_ascii=False),),
-            )
 
     def close(self) -> None:
         with self._lock:

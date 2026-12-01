@@ -121,31 +121,21 @@ def test_decoration_waits_for_confirmation_across_restart(tmp_path: Path):
         assert not list((settings.data_dir / "versions" / second).glob("*.mp4"))
 
 
-def test_settings_require_password_and_survive_restart(tmp_path: Path):
+def test_debug_unlock_requires_password_and_invalidates_token_on_restart(tmp_path: Path):
     settings = _make_settings(tmp_path, settings_password="设置验收口令")
     login = {"password": "设置验收口令"}
     with TestClient(create_app(settings)) as client:
         assert client.post("/api/settings/unlock", json={"password": "错误密码"}).status_code == 401
         unlocked = client.post("/api/settings/unlock", json=login).json()
-        generation = unlocked["settings"]
-        assert (generation["image_width"], generation["image_height"]) == (2560, 1440)
-        assert (generation["video_width"], generation["video_height"]) == (1920, 1080)
-        for species in ("cat", "dog"):
-            assert set(generation["prompts"][species]) == {"image", "idle", "left", "center", "right"}
-
-        generation["provider"] = "comfyui"
-        generation["prompts"]["cat"]["idle"] = "轻轻呼吸，首尾保持同一姿势。"
-        generation["prompts"]["dog"]["right"] = "用鼻尖碰触右侧热区。"
-        assert client.put("/api/settings", json=generation).status_code == 401
+        assert unlocked["token"]
+        assert "settings" not in unlocked
         auth = {"Authorization": f"Bearer {unlocked['token']}"}
-        invalid = {**generation, "video_height": 1081}
-        assert client.put("/api/settings", headers=auth, json=invalid).status_code == 422
-        assert client.put("/api/settings", headers=auth, json=generation).status_code == 200
-        assert client.get("/api/config").json()["provider"] == "comfyui"
+        assert client.get("/api/debug/meta", headers=auth).status_code == 200
+        assert client.put("/api/settings", headers=auth, json={}).status_code in {404, 405}
 
     with TestClient(create_app(settings)) as client:
-        assert client.put("/api/settings", headers=auth, json=generation).status_code == 401
-        assert client.post("/api/settings/unlock", json=login).json()["settings"] == generation
+        assert client.get("/api/debug/meta", headers=auth).status_code == 401
+        assert client.post("/api/settings/unlock", json=login).status_code == 200
 
 
 def test_pet_crud_and_photo_validation(tmp_path: Path):

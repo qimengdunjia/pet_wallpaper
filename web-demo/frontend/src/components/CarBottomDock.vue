@@ -24,9 +24,9 @@ const isDarkStage = computed(
     systemState.route === "generating",
 );
 
-// MasterGo 底栏从左到右为生成设置、全景影像、导航、音乐和应用中心。
+// MasterGo 底栏从左到右为设置（生成调试台）、全景影像、导航、音乐和应用中心。
 const dockApps = [
-  { label: "生成设置", icon: settingsIcon, action: openSettings },
+  { label: "设置", icon: settingsIcon, action: openSettings },
   { label: "全景影像", icon: camera360Icon },
   { label: "导航", icon: navigationIcon },
   { label: "音乐", icon: musicIcon },
@@ -48,7 +48,7 @@ function handleDockHint(label: string) {
 
 function openSettings() {
   interruptPlayback();
-  setRoute("settings");
+  setRoute("debug");
 }
 </script>
 

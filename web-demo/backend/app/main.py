@@ -38,7 +38,7 @@ from .debug_runner import (
     validate_http_endpoint,
 )
 from .decoration import BACKGROUNDS, THUMBNAILS, Accessory, Background, Decoration, compose_decoration, styled_video_prompt
-from .generation_settings import GenerationSettings, SettingsAccess, SettingsLogin, default_generation_settings
+from .generation_settings import SettingsAccess, SettingsLogin, default_generation_settings
 from .media import PhotoValidationError, inspect_image, inspect_video, normalize_photo
 from .providers import (
     BaseGenerationProvider,
@@ -330,10 +330,7 @@ def create_app(
     worker = GenerationWorker(config, db, provider)
     runner = debug_runner or DebugRunner(config, db)
     settings_access = SettingsAccess(config.data_dir, config.settings_password)
-    initial_generation = default_generation_settings(config.provider)
-
-    def generation_settings() -> dict:
-        return db.get_generation_settings() or initial_generation
+    default_generation = default_generation_settings(config.provider)
 
     def require_settings_token(authorization: str = "", query_token: str = "") -> None:
         header_val = authorization or (f"Bearer {query_token}" if query_token else "")
@@ -397,7 +394,7 @@ def create_app(
         transitions = manifest.get("transitions", {})
         intro = transitions.get("intro", {})
         loop = transitions.get("loop", {})
-        mode = generation_settings()["provider"]
+        mode = default_generation["provider"]
         return {
             "provider": mode,
             "mock_controls_enabled": mode == "mock" and config.mock_controls_enabled,
@@ -418,26 +415,11 @@ def create_app(
 
     @app.post("/api/settings/unlock")
     def unlock_settings(login: SettingsLogin):
-        """验证设置密码，返回访问令牌及当前生成设置。"""
+        """验证密码，返回调试台短期访问令牌。"""
         token = settings_access.unlock(login.password.get_secret_value())
         if token is None:
             raise HTTPException(401, "设置密码错误")
-        return {"token": token, "settings": generation_settings()}
-
-    @app.put("/api/settings")
-    def save_settings(settings: dict, authorization: str = Header(default="")):
-        """凭短期令牌保存生成配置，返回校验后的设置及 Mock 控件状态。"""
-        if not settings_access.allows(authorization):
-            raise HTTPException(401, "请重新输入设置密码")
-        try:
-            validated = GenerationSettings.model_validate(settings)
-        except ValidationError as exc:
-            raise HTTPException(422, "提示词需为 1–2500 字，尺寸需在 128–4096 像素内，生图宽高为 32 的倍数，视频宽高为偶数") from exc
-        if validated.provider == "kling" and not config.kling_api_key:
-            raise HTTPException(422, "请先在后端配置 KLING_API_KEY")
-        saved = validated.model_dump()
-        db.save_generation_settings(saved)
-        return {"settings": saved, "mock_controls_enabled": validated.provider == "mock" and config.mock_controls_enabled}
+        return {"token": token}
 
     # ── 生成调试台 API（支持 ComfyUI 与可灵的所有图片/视频分支调试） ────────────
 
@@ -445,13 +427,13 @@ def create_app(
     def get_debug_meta(authorization: str = Header(default="")):
         """返回 ComfyUI 与可灵的默认模型、参数、预置提示词及参考图列表。"""
         require_settings_token(authorization)
-        return build_debug_meta(config, generation_settings())
+        return build_debug_meta(config, default_generation)
 
     @app.post("/api/debug/preset-prompt")
     def generate_debug_preset_prompt(body: PresetPromptRequest, authorization: str = Header(default="")):
         """按场景与物种装扮生成与正式链路一致的默认提示词及推荐参数。"""
         require_settings_token(authorization)
-        return build_preset_prompt(body, generation_settings())
+        return build_preset_prompt(body, default_generation)
 
     @app.get("/api/debug/comfyui/info")
     async def get_debug_comfyui_info(base_url: str = "", authorization: str = Header(default="")):
@@ -847,7 +829,7 @@ def create_app(
         else:
             raise HTTPException(422, "请上传一张清晰的宠物正面照")
 
-        selected = generation_settings()
+        selected = default_generation
         mode = retry_job["provider"] if retry_job else selected["provider"]
         mock_options: dict = {}
         if mode == "mock" and config.mock_controls_enabled:

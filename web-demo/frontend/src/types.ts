@@ -13,7 +13,6 @@ export type RouteView =
   | "onboarding-decoration"
   | "generating"
   | "wallpaper"
-  | "settings"
   | "debug";
 
 export type DecorationBackground = "cream" | "pink" | "blue" | "lavender";
@@ -22,16 +21,6 @@ export type DecorationAccessory = "none" | "bow-tie" | "bandana" | "glasses" | "
 export interface DecorationChoice {
   background: DecorationBackground;
   accessory: DecorationAccessory;
-}
-
-export interface GenerationSettings {
-  provider: ProviderMode;
-  image_width: number;
-  image_height: number;
-  video_width: number;
-  video_height: number;
-  // 每种宠物有四段动作视频，待机图另有一条提示词。
-  prompts: Record<Species, Record<ActionSlot | "image", string>>;
 }
 
 export interface ImageAssetMeta {

@@ -35,7 +35,6 @@ import OnboardingDecorationView from "@/views/OnboardingDecorationView.vue";
 import OnboardingSpeciesView from "@/views/OnboardingSpeciesView.vue";
 import OnboardingUploadView from "@/views/OnboardingUploadView.vue";
 import DebugStudioView from "@/views/DebugStudioView.vue";
-import SettingsView from "@/views/SettingsView.vue";
 import WallpaperStageView from "@/views/WallpaperStageView.vue";
 import WelcomeView from "@/views/WelcomeView.vue";
 
@@ -71,8 +70,8 @@ async function bootstrap() {
     }
 
     const hashRoute = window.location.hash.replace(/^#\/?/, "").trim();
-    const navigate = (route: Exclude<RouteView, "settings" | "debug">) => {
-      if (hashRoute === "settings" || hashRoute === "debug") {
+    const navigate = (route: Exclude<RouteView, "debug">) => {
+      if (hashRoute === "debug") {
         setRoute(hashRoute);
         systemState.settingsReturnRoute = route;
       } else {
@@ -107,7 +106,7 @@ async function bootstrap() {
     if (currentWallpaper) {
       if (hashRoute === "home") {
         navigate("home");
-      } else if ((hashRoute === "generating" || hashRoute === "settings") && activeJobs.length > 0) {
+      } else if (hashRoute === "generating" && activeJobs.length > 0) {
         startWaitingBatch(activeJobs.map((j) => j.id));
         navigate("generating");
       } else {
@@ -152,7 +151,6 @@ function handleHashChange() {
     hash === "onboarding-decoration" ||
     hash === "generating" ||
     hash === "wallpaper" ||
-    hash === "settings" ||
     hash === "debug"
   ) {
     setRoute(hash, { syncHash: false });
@@ -206,7 +204,6 @@ onBeforeUnmount(() => {
       <OnboardingDecorationView v-else-if="systemState.route === 'onboarding-decoration'" />
       <LoadingTransitionView v-else-if="systemState.route === 'generating'" />
       <WallpaperStageView v-else-if="systemState.route === 'wallpaper'" />
-      <SettingsView v-else-if="systemState.route === 'settings'" />
       <DebugStudioView v-else-if="systemState.route === 'debug'" />
     </template>
 

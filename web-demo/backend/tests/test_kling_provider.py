@@ -35,6 +35,7 @@ from app.providers import (
     _encode_kling_image,
     format_kling_image_prompt,
     format_kling_video_prompt,
+    normalize_kling_video_prompt,
     validate_kling_prompt_length,
 )
 
@@ -42,7 +43,6 @@ KEYS = ("idle", "left", "center", "right")
 STAGES = ("idle-video", "left", "center", "right")
 IMAGE_REFS = ("<<<image_1>>>", "<<<image_2>>>")
 SILENT = "\n无字幕、无背景音乐、无对话。"
-FRAME_HEADER = "@start为首帧，@end为尾帧，两者为同一张待机图。\n"
 
 
 def _comfy_image_prompt(prompt: str, *, portrait: bool = False, accessory: bool = False) -> str:
@@ -101,7 +101,8 @@ def test_video_prompts_match_comfyui(species: str, styled: bool, model: str):
         wrapped = workflow["conditioning"]["inputs"]["prompt"]
         assert f"integrated_multimodal_description: [Shot 1] {core}\n\n" in wrapped
         actual = format_kling_video_prompt(core, model=model)
-        assert actual == (FRAME_HEADER if model == "kling-4.0" else "") + core + SILENT
+        assert actual == normalize_kling_video_prompt(core, model=model)
+        assert ("@start" in actual and "@end" in actual) if model == "kling-4.0" else ("首帧参考图" in actual)
         assert all(marker not in actual for marker in (
             "How the reference pictures align", "integrated_multimodal_description", "<Picture 1>", "<Picture 2>",
         ))
@@ -435,7 +436,7 @@ def test_staged_generation_uses_frozen_protocol(kling_stub: tuple[Settings, _Kli
     else:
         first_frame["id"], last_frame["id"] = "start", "end"
     expected_prompts = {
-        (FRAME_HEADER if model == "kling-4.0" else "") + styled_video_prompt(snapshot["prompts"][key]) + SILENT
+        format_kling_video_prompt(styled_video_prompt(snapshot["prompts"][key]), model=model)
         for key in KEYS
     }
     assert len(stub.posts[2:]) == len(expected_prompts) == 4
@@ -473,7 +474,7 @@ def test_video_concurrency_serializes_state(
         job["generation_config"] = {"prompts": {"cat": custom, "dog": {"left": "狗狗左侧动作"}}}
         defaults = default_generation_settings("comfyui")["prompts"]["cat"]
         stage_for_prompt = {
-            (custom.get(key) or defaults[key]) + SILENT: stage for key, stage in zip(KEYS, STAGES)
+            format_kling_video_prompt(custom.get(key) or defaults[key]): stage for key, stage in zip(KEYS, STAGES)
         }
         state = job["remote_tasks"]
         active_tasks: set[str] = set()

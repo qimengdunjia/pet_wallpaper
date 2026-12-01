@@ -14,6 +14,8 @@ from PIL import Image
 
 from app.comfyui_workflows import OUTPUT_NODE
 from app.config import Settings
+from app.debug_runner import PresetPromptRequest, build_debug_meta, build_preset_prompt
+from app.generation_settings import default_generation_settings
 from app.main import create_app
 
 ASSETS_DIR = Path(__file__).resolve().parents[2] / "assets"
@@ -167,7 +169,7 @@ def test_debug_endpoints_require_settings_token_and_return_meta_and_presets(tmp_
 
 
 def test_kling_debug_meta_presets_and_submission_normalize_picture_refs(tmp_path: Path):
-    """验证生成设置保存了 ComfyUI <Picture 1> 模板时，可灵调试台初始化、套用预设及提交均自动转换引用格式。"""
+    """验证默认模板含 ComfyUI <Picture 1> 时，可灵调试台初始化、套用预设及提交均自动转换引用格式。"""
     recorded_video_prompts: list[tuple[str, str]] = []
     mp4_bytes = SAMPLE_MP4.read_bytes()
 
@@ -189,93 +191,85 @@ def test_kling_debug_meta_presets_and_submission_normalize_picture_refs(tmp_path
             )
         raise AssertionError(f"未预期的请求: {request.method} {request.url}")
 
-    app = create_app(_build_test_settings(tmp_path))
+    test_settings = _build_test_settings(tmp_path)
+    custom_generation = default_generation_settings("comfyui")
+    comfy_video_prompt = (
+        "完全以 <Picture 1> 作为唯一视觉锚点（视频首帧 Picture 1 与尾帧 Picture 2 均为同一张 <Picture 1>），"
+        "保持 <Picture 1> 外观并回到 <Picture 1>（首帧 Picture 1 与尾帧 Picture 2）。无背景音乐。"
+    )
+    custom_generation["prompts"]["cat"]["image"] = "保持与 <Picture 1> 一致风格。"
+    custom_generation["prompts"]["cat"]["idle"] = comfy_video_prompt
+    custom_generation["prompts"]["dog"]["idle"] = comfy_video_prompt
+
+    # 1. 可灵默认值不应残留 <Picture 1>，ComfyUI 仍保留原文
+    meta = build_debug_meta(test_settings, custom_generation)
+    assert "<Picture 1>" in meta["comfyui"]["image_defaults"]["prompt"]
+    assert "<Picture 1>" in meta["comfyui"]["video_defaults"]["prompt"]
+    assert "<<<image_1>>>" in meta["kling"]["image_defaults"]["prompt"]
+    assert "<Picture 1>" not in meta["kling"]["image_defaults"]["prompt"]
+    assert "<Picture 1>" not in meta["kling"]["video_defaults"]["prompt"]
+    assert "Picture 2" not in meta["kling"]["video_defaults"]["prompt"]
+    assert "首帧参考图" in meta["kling"]["video_defaults"]["prompt"]
+
+    # 2. 套用预设：ComfyUI 保留 <Picture 1>；可灵 3.0 转为自然语言；可灵 4.0 转为 @start/@end
+    comfy_preset = build_preset_prompt(
+        PresetPromptRequest(provider="comfyui", media_type="video", preset="idle-video", species="dog"),
+        custom_generation,
+    )
+    assert "<Picture 1>" in comfy_preset["prompt"]
+
+    kling3_preset = build_preset_prompt(
+        PresetPromptRequest(
+            provider="kling",
+            media_type="video",
+            preset="idle-video",
+            species="dog",
+            model_name="kling-3.0",
+        ),
+        custom_generation,
+    )
+    assert "<Picture" not in kling3_preset["prompt"]
+    assert "@start" not in kling3_preset["prompt"]
+    assert "首帧参考图" in kling3_preset["prompt"]
+
+    kling4_preset = build_preset_prompt(
+        PresetPromptRequest(
+            provider="kling",
+            media_type="video",
+            preset="idle-video",
+            species="dog",
+            model_name="kling-4.0",
+            last_frame_mode="same",
+        ),
+        custom_generation,
+    )
+    assert "<Picture" not in kling4_preset["prompt"]
+    assert "@start" in kling4_preset["prompt"]
+    assert "@end" in kling4_preset["prompt"]
+
+    kling4_first_only = build_preset_prompt(
+        PresetPromptRequest(
+            provider="kling",
+            media_type="video",
+            preset="idle-video",
+            species="dog",
+            model_name="kling-4.0",
+            last_frame_mode="none",
+        ),
+        custom_generation,
+    )
+    assert "@start" in kling4_first_only["prompt"]
+    assert "@end" not in kling4_first_only["prompt"]
+    assert "均为同一张" not in kling4_first_only["prompt"]
+    assert comfy_video_prompt in kling4_first_only["source_prompt"]
+
+    app = create_app(test_settings)
     app.state.debug_runner._kling_client = httpx.AsyncClient(transport=httpx.MockTransport(kling_handler))
     app.state.debug_runner._owns_kling_client = True
 
     with TestClient(app) as client:
-        unlock_resp = client.post("/api/settings/unlock", json={"password": "debug-secret"})
-        assert unlock_resp.status_code == 200
-        unlock_data = unlock_resp.json()
-        token = unlock_data["token"]
+        token = _unlock(client)
         headers = {"Authorization": f"Bearer {token}"}
-
-        current_settings = unlock_data["settings"]
-        comfy_video_prompt = (
-            "完全以 <Picture 1> 作为唯一视觉锚点（视频首帧 Picture 1 与尾帧 Picture 2 均为同一张 <Picture 1>），"
-            "保持 <Picture 1> 外观并回到 <Picture 1>（首帧 Picture 1 与尾帧 Picture 2）。无背景音乐。"
-        )
-        current_settings["prompts"]["cat"]["image"] = "保持与 <Picture 1> 一致风格。"
-        current_settings["prompts"]["cat"]["idle"] = comfy_video_prompt
-        current_settings["prompts"]["dog"]["idle"] = comfy_video_prompt
-        save_resp = client.put("/api/settings", headers=headers, json=current_settings)
-        assert save_resp.status_code == 200
-
-        # 1. /api/debug/meta 的可灵默认值不应残留 <Picture 1>，ComfyUI 仍保留原文
-        meta = client.get("/api/debug/meta", headers=headers).json()
-        assert "<Picture 1>" in meta["comfyui"]["image_defaults"]["prompt"]
-        assert "<Picture 1>" in meta["comfyui"]["video_defaults"]["prompt"]
-        assert "<<<image_1>>>" in meta["kling"]["image_defaults"]["prompt"]
-        assert "<Picture 1>" not in meta["kling"]["image_defaults"]["prompt"]
-        assert "<Picture 1>" not in meta["kling"]["video_defaults"]["prompt"]
-        assert "Picture 2" not in meta["kling"]["video_defaults"]["prompt"]
-        assert "首帧参考图" in meta["kling"]["video_defaults"]["prompt"]
-
-        # 2. 套用预设：ComfyUI 保留 <Picture 1>；可灵 3.0 转为自然语言；可灵 4.0 转为 @start/@end
-        comfy_preset = client.post(
-            "/api/debug/preset-prompt",
-            headers=headers,
-            json={"provider": "comfyui", "media_type": "video", "preset": "idle-video", "species": "dog"},
-        ).json()
-        assert "<Picture 1>" in comfy_preset["prompt"]
-
-        kling3_preset = client.post(
-            "/api/debug/preset-prompt",
-            headers=headers,
-            json={
-                "provider": "kling",
-                "media_type": "video",
-                "preset": "idle-video",
-                "species": "dog",
-                "model_name": "kling-3.0",
-            },
-        ).json()
-        assert "<Picture" not in kling3_preset["prompt"]
-        assert "@start" not in kling3_preset["prompt"]
-        assert "首帧参考图" in kling3_preset["prompt"]
-
-        kling4_preset = client.post(
-            "/api/debug/preset-prompt",
-            headers=headers,
-            json={
-                "provider": "kling",
-                "media_type": "video",
-                "preset": "idle-video",
-                "species": "dog",
-                "model_name": "kling-4.0",
-                "last_frame_mode": "same",
-            },
-        ).json()
-        assert "<Picture" not in kling4_preset["prompt"]
-        assert "@start" in kling4_preset["prompt"]
-        assert "@end" in kling4_preset["prompt"]
-
-        kling4_first_only = client.post(
-            "/api/debug/preset-prompt",
-            headers=headers,
-            json={
-                "provider": "kling",
-                "media_type": "video",
-                "preset": "idle-video",
-                "species": "dog",
-                "model_name": "kling-4.0",
-                "last_frame_mode": "none",
-            },
-        ).json()
-        assert "@start" in kling4_first_only["prompt"]
-        assert "@end" not in kling4_first_only["prompt"]
-        assert "均为同一张" not in kling4_first_only["prompt"]
-        assert comfy_video_prompt in kling4_first_only["source_prompt"]
 
         # 3. 直接带 <Picture 1> 提交给可灵 4.0 / 3.0 视频时，实际发送的请求体会转换掉 <>
         for model_name in ("kling-4.0", "kling-3.0"):

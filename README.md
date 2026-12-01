@@ -36,7 +36,7 @@ npm run build
 cd ../..
 ```
 
-> 网页 Demo 底栏的齿轮可解锁生成设置，切换 Mock、ComfyUI 或可灵并编辑猫狗动作提示词。密码、ComfyUI 地址和可灵密钥的配置见[后端说明](web-demo/backend/README.md)。
+> 网页 Demo 底栏的齿轮可直接解锁生成调试台，独立调试 ComfyUI 与可灵图片/视频生成。默认供应商、密码、ComfyUI 地址和可灵密钥的配置见[后端说明](web-demo/backend/README.md)。
 
 ### 启动与离线验证
 

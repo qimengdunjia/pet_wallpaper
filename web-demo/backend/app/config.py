@@ -60,7 +60,7 @@ class Settings:
     frontend_dist: Path = WEB_DEMO_ROOT / "frontend" / "dist"
     mock_delay_seconds: float = 2.0
     mock_controls_enabled: bool = True
-    settings_password: str = field(default="", repr=False)  # 设置页密码，可由环境变量覆盖。
+    settings_password: str = field(default="", repr=False)  # 调试台解锁密码，可由环境变量覆盖。
     comfyui_base_url: str = "http://127.0.0.1:18188"  # 本机 SSH 转发入口。
     comfyui_secondary_base_url: str = ""  # 与主实例共用输入和输出目录的第二张 GPU 入口。
     comfyui_poll_seconds: float = 3.0

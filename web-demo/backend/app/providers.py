@@ -4,12 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import importlib.util
 import re
 import shutil
-import sys
 import time
-import types
 from functools import partial
 from io import BytesIO
 from math import ceil
@@ -21,7 +18,7 @@ import httpx
 from PIL import Image, ImageOps
 
 from .comfyui_workflows import adapt_video_tail_prompt
-from .config import REPO_ROOT, Settings
+from .config import Settings
 from .decoration import (
     PORTRAIT_IMAGE_SIZE,
     Decoration,
@@ -30,27 +27,6 @@ from .decoration import (
     styled_idle_prompt,
     styled_video_prompt,
 )
-
-
-def _load_algo_presets() -> tuple[dict, dict]:
-    """隔离加载 algorithm-lab 中的 PRD 提示词预设，避免与后端自身的 app 包名冲突。"""
-    algo_app_dir = REPO_ROOT / "algorithm-lab" / "app"
-    pkg_name = "_algo_lab_app"
-    if pkg_name not in sys.modules:
-        pkg = types.ModuleType(pkg_name)
-        pkg.__path__ = [str(algo_app_dir)]  # type: ignore[attr-defined]
-        sys.modules[pkg_name] = pkg
-        for mod_name in ("video", "wallpaper"):
-            spec = importlib.util.spec_from_file_location(f"{pkg_name}.{mod_name}", algo_app_dir / f"{mod_name}.py")
-            assert spec is not None and spec.loader is not None
-            mod = importlib.util.module_from_spec(spec)
-            sys.modules[f"{pkg_name}.{mod_name}"] = mod
-            spec.loader.exec_module(mod)
-    wallpaper_mod = sys.modules[f"{pkg_name}.wallpaper"]
-    return wallpaper_mod.IMAGE_PRESETS, wallpaper_mod.VIDEO_PRESET_LOOKUP
-
-
-ALGO_IMAGE_PRESETS, ALGO_VIDEO_PRESETS = _load_algo_presets()
 
 PersistRemoteFn = Callable[[dict], Awaitable[None]]
 ProgressFn = Callable[[str, int], Awaitable[None]]

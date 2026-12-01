@@ -6,8 +6,8 @@
 
 ## 目录结构
 
-- [`app/config.py`](app/config.py)：读取 `.env` 与环境变量中的供应商地址、数据目录和设置密码
-- [`app/db.py`](app/db.py)：使用 SQLite WAL 持久化宠物档案、生成任务、生成设置以及壁纸版本
+- [`app/config.py`](app/config.py)：读取 `.env` 与环境变量中的供应商地址、数据目录和调试台解锁密码
+- [`app/db.py`](app/db.py)：使用 SQLite WAL 持久化宠物档案、生成任务、壁纸版本以及调试记录
 - [`app/media.py`](app/media.py)：照片规范化校验、FFprobe 视频规格读取、版本资产完整性校验
 - [`app/providers.py`](app/providers.py)：`mock` 和 `kling` 生成适配器，可灵与 ComfyUI 共用分物种提示词和装扮模板
 - [`app/comfyui.py`](app/comfyui.py)：提交 MiniMax H3 生图和 Pika H3 视频任务，查询历史并下载成品
@@ -25,9 +25,9 @@ cp -n web-demo/backend/.env.example web-demo/backend/.env
 bash scripts/run_demo.sh
 ```
 
-点击 Demo 底栏的齿轮，输入密码进入「生成设置」。密码由 `DEMO_SETTINGS_PASSWORD` 指定，留空时服务首次启动会生成密码并写入数据目录的 `settings-password`。默认路径是 `web-demo/backend/data/settings-password`。
+点击 Demo 底栏的齿轮，输入密码直接进入「生成调试台」。密码由 `DEMO_SETTINGS_PASSWORD` 指定，留空时服务首次启动会生成密码并写入数据目录的 `settings-password`。默认路径是 `web-demo/backend/data/settings-password`。
 
-使用 ComfyUI 时，将 `z890ud` 的 `8188` 端口转发到本机 `18188`，并在设置页选择 ComfyUI。服务地址可由后端的 `COMFYUI_BASE_URL` 覆盖。默认生图尺寸为 2560×1440。视频以 1344×768 采样，首尾共用等比居中裁切至采样尺寸的参考图，成片默认等比居中裁切为 1920×1080、24 fps 的 MP4。待机、左侧、中央和右侧各有一段四秒视频，猫咪与狗狗分别保存提示词。
+使用 ComfyUI 时，将 `z890ud` 的 `8188` 端口转发到本机 `18188`，并在 `web-demo/backend/.env` 中设置 `DEMO_PROVIDER=comfyui`。服务地址可由后端的 `COMFYUI_BASE_URL` 覆盖。默认生图尺寸为 2560×1440。视频以 1344×768 采样，首尾共用等比居中裁切至采样尺寸的参考图，成片默认等比居中裁切为 1920×1080、24 fps 的 MP4。待机、左侧、中央和右侧各有一段四秒视频。
 
 ```bash
 ssh -N -L 127.0.0.1:18188:127.0.0.1:8188 z890ud
@@ -41,7 +41,7 @@ ssh -N -L 127.0.0.1:18188:127.0.0.1:8188 -L 127.0.0.1:18189:127.0.0.1:8189 z890u
 
 可灵需在 `web-demo/backend/.env` 中配置 `KLING_API_KEY`。装扮流程先用可灵图片接口（支持 `kling-v3-omni`、`kling-image-o1` 或 `kling-4.0`，可通过 `KLING_IMAGE_MODEL` 配置，默认 `kling-v3-omni`）生成 1:1 正面照，确认后用原照与所选配饰生成 16:9 待机图。装扮任务与旧式任务均以同一待机图作为首尾帧，生成待机、左侧、中央和右侧四段视频。重启后按已保存的任务 ID 继续查询。若提交中断且缺少任务 ID，需先到可灵控制台核对。
 
-可灵视频默认使用 `kling-3.0`、`1080p` 和 4 秒，可通过 `KLING_VIDEO_MODEL`、`KLING_VIDEO_RESOLUTION`、`KLING_VIDEO_DURATION` 调整。创建任务时保存这三项参数。`KLING_VIDEO_CONCURRENCY` 控制每个任务同时提交、查询及下载的视频数，取值 1～4，默认 4。设置页中的输出尺寸用于 ComfyUI，设置保存后作用于新任务并保存在 SQLite 中。`DEMO_PROVIDER` 用于首次保存之前的初始模式。
+可灵视频默认使用 `kling-3.0`、`1080p` 和 4 秒，可通过 `KLING_VIDEO_MODEL`、`KLING_VIDEO_RESOLUTION`、`KLING_VIDEO_DURATION` 调整。创建任务时保存这三项参数。`KLING_VIDEO_CONCURRENCY` 控制每个任务同时提交、查询及下载的视频数，取值 1～4，默认 4。正式生成的默认供应商由 `DEMO_PROVIDER` 指定；通过底栏齿轮直接打开的「生成调试台」支持独立调整 ComfyUI 与可灵各项参数。
 
 ## 装扮流程
 

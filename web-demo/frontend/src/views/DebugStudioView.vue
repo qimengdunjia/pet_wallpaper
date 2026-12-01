@@ -938,7 +938,7 @@ onBeforeUnmount(() => {
         </div>
       </header>
       <form class="lock-form" @submit.prevent="unlock">
-        <label for="debug-password">设置密码（与生成设置共用）</label>
+        <label for="debug-password">设置密码</label>
         <input
           id="debug-password"
           ref="passwordInput"
@@ -1012,10 +1012,6 @@ onBeforeUnmount(() => {
               视频生成
             </button>
           </div>
-
-          <button class="btn btn-soft btn-sm" type="button" @click="setRoute('settings')">
-            前往生成设置
-          </button>
         </div>
       </header>
 

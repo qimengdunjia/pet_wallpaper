@@ -10,7 +10,7 @@
 - [`src/lib/api.ts`](src/lib/api.ts)：后端 REST API 客户端与幂等键生成
 - [`src/lib/preload.ts`](src/lib/preload.ts)：壁纸图片解码与视频元数据预加载校验
 - [`src/stores/`](src/stores/)：`systemStore`、`petStore`、`playerStore` 与 `generationStore`
-- [`src/views/`](src/views/)：欢迎页、首页常态、物种选择、照片录入、过场等待（3 秒先导 + 7 秒循环）与壁纸舞台
+- [`src/views/`](src/views/)：欢迎页、首页常态、物种选择、照片录入、宠物装扮、过场等待（3 秒先导 + 7 秒循环）、壁纸舞台与生成调试台
 - [`src/components/`](src/components/)：顶栏系统控件、最高优先级驾驶安全提醒、演示验收抽屉、选宠与信息编辑弹窗
 
 ## MasterGo 界面素材

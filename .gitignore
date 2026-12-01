@@ -38,5 +38,6 @@ draft_*_folder/
 /dog_test_*.xml
 /video_pika_h3_flex_fl2va.json
 *.pptx
+*.zip
 /algorithm-lab/docs/*.html
 docs/prd-screenshots/

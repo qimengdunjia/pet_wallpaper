@@ -1,8 +1,9 @@
 // 文件用途：验证生成调试台页面的解锁、ComfyUI/可灵分支切换、预设填充、参数修改提交及图转视频复用流程。
 import { flushPromises, mount } from "@vue/test-utils";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import CarBottomDock from "@/components/CarBottomDock.vue";
 import DebugStudioView from "@/views/DebugStudioView.vue";
-import { resetSystemState, systemState } from "@/stores/systemStore";
+import { setRoute, resetSystemState, systemState } from "@/stores/systemStore";
 
 const mockMeta = {
   comfyui: {
@@ -130,7 +131,7 @@ describe("DebugStudioView", () => {
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       if (url === "/api/settings/unlock") {
-        return new Response(JSON.stringify({ token: "tok-123", settings: {} }), { status: 200 });
+        return new Response(JSON.stringify({ token: "tok-123" }), { status: 200 });
       }
       if (url === "/api/debug/meta") {
         return new Response(JSON.stringify(mockMeta), { status: 200 });
@@ -396,5 +397,14 @@ describe("DebugStudioView", () => {
       vi.useRealTimers();
       vi.unstubAllGlobals();
     }
+  });
+
+  it("点击底栏设置按钮直接进入生成调试台", async () => {
+    setRoute("home", { syncHash: false });
+    const dock = mount(CarBottomDock);
+    await dock.get('button[aria-label="设置"]').trigger("click");
+    expect(systemState.route).toBe("debug");
+    expect(systemState.settingsReturnRoute).toBe("home");
+    dock.unmount();
   });
 });
