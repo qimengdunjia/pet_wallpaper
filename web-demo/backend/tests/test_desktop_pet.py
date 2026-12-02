@@ -98,6 +98,10 @@ def test_desktop_pet_resumes_generation_and_publishes_only_complete_model_bundle
         assert pet["id"] == "preset-dog"
         assert list(pet["videos"]) == ["idle", "music", "click", "drag"]
         assert [graph[OUTPUT_NODE]["class_type"] for graph in graphs.values()] == ["SaveImage"] * 2 + ["SaveVideo"] * 4
+        for graph in graphs.values():
+            if graph[OUTPUT_NODE]["class_type"] == "SaveVideo":
+                assert (graph["conditioning"]["inputs"]["width"], graph["conditioning"]["inputs"]["height"]) == (384, 384)
+                assert (graph["scale_frames"]["inputs"]["width"], graph["scale_frames"]["inputs"]["height"]) == (384, 384)
         references = list(uploaded.values())
         assert [path.name for path in references] == ["source.jpg"] + ["output-0.png"] * 5
         assert references[1:5] == [references[1]] * 4
@@ -107,11 +111,21 @@ def test_desktop_pet_resumes_generation_and_publishes_only_complete_model_bundle
                 assert published.mode == "RGBA"
                 assert published.getpixel((0, 0))[3] == 0
                 assert published.getpixel((256, 256))[3] == 255
-        for url in pet["videos"].values():
+        for slot, url in pet["videos"].items():
             response = client.get(url, headers={"Range": "bytes=0-7"})
             assert response.status_code == 206
             assert response.headers["content-type"] == "video/webm"
             assert response.content.startswith(b"\x1a\x45\xdf\xa3")
+            video_file = tmp_path / f"published-{slot}.webm"
+            video_file.write_bytes(client.get(url).content)
+            probe = subprocess.run(
+                [
+                    "ffprobe", "-v", "error", "-select_streams", "v:0",
+                    "-show_entries", "stream=width,height", "-of", "csv=p=0:s=x", str(video_file),
+                ],
+                capture_output=True, text=True, check=True, timeout=15,
+            )
+            assert probe.stdout.strip() == "384x384"
         assert client.get("/api/desktop-pets", headers={"X-Demo-Session": "other"}).json()["pets"] == []
         assert client.get(pet["image_url"], headers={"X-Demo-Session": "other"}).status_code == 404
 

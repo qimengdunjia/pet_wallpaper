@@ -14,7 +14,7 @@ from PIL import Image
 
 from app.comfyui_workflows import OUTPUT_NODE
 from app.config import Settings
-from app.debug_runner import PresetPromptRequest, build_debug_meta, build_preset_prompt
+from app.debug_runner import KlingVideoParams, PresetPromptRequest, build_debug_meta, build_preset_prompt
 from app.generation_settings import default_generation_settings
 from app.main import create_app
 
@@ -931,3 +931,48 @@ def test_kling_image_4_0_single_and_series_debug(tmp_path: Path):
             "aspect_ratio": "4:3",
             "series_amount": 4,
         }
+
+
+@pytest.mark.parametrize("species", ["cat", "dog", "bird"])
+@pytest.mark.parametrize("preset", ["desktop-idle-video", "desktop-music", "desktop-click", "desktop-drag"])
+def test_desktop_video_presets_use_384_and_reuse_comfyui_prompt_for_kling(species: str, preset: str):
+    """验证桌宠全部动作预设统一使用 384x384 分辨率，且可灵直接复用 ComfyUI 提示词并完成格式转换。"""
+    comfy = build_preset_prompt(
+        PresetPromptRequest(provider="comfyui", media_type="video", preset=preset, species=species),
+        {},
+    )
+    assert comfy["recommended_params"] == {
+        "sample_width": 384, "sample_height": 384, "output_width": 384, "output_height": 384,
+    }
+    assert "<Picture 1>" in comfy["prompt"]
+    assert "<Picture 2>" in comfy["prompt"]
+    if preset in {"desktop-music", "desktop-click", "desktop-drag"}:
+        assert "【动作过程：总时长 4 秒】" in comfy["prompt"]
+    if species == "cat" and preset == "desktop-click":
+        assert "逗猫棒" not in comfy["prompt"]
+
+    modes = ("same",) if preset == "desktop-drag" else ("same", "custom", "none")
+    for model in ("kling-3.0", "kling-4.0"):
+        for mode in modes:
+            kling = build_preset_prompt(
+                PresetPromptRequest(
+                    provider="kling", media_type="video", preset=preset, species=species,
+                    model_name=model, last_frame_mode=mode,
+                ),
+                {},
+            )
+            assert kling["source_prompt"] == comfy["source_prompt"]
+            rendered = kling["prompt"]
+            assert "<Picture" not in rendered and "Picture 1" not in rendered and "Picture 2" not in rendered
+            if model == "kling-4.0":
+                assert "@start" in rendered
+                assert ("@end" in rendered) is (mode != "none")
+            else:
+                assert "@start" not in rendered and "@end" not in rendered
+                if mode == "none":
+                    assert "尾帧参考图" not in rendered
+            # 提交阶段经 KlingVideoParams.final_prompt 再次校验长度与尾帧格式
+            final_text = KlingVideoParams(
+                prompt=kling["source_prompt"], model=model, last_frame_mode=mode, auto_format_prompt=True,
+            ).final_prompt()
+            assert final_text == rendered

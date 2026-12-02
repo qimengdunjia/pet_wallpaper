@@ -20,7 +20,7 @@ from PIL import Image
 from .config import Settings
 from .db import DemoDatabase
 from .debug_runner import (
-    DESKTOP_CHROMA, ComfyUIImageParams, ComfyUIVideoParams, DebugRunner,
+    DESKTOP_CHROMA, DESKTOP_VIDEO_SIZE, ComfyUIImageParams, ComfyUIVideoParams, DebugRunner,
     KlingImageParams, KlingVideoParams, PresetPromptRequest, build_preset_prompt,
 )
 from .media import AssetValidationError
@@ -39,6 +39,7 @@ DESKTOP_STEPS = {
 }
 DESKTOP_IMAGES = ("still", "drag-pose")
 DESKTOP_VIDEOS = ("idle", "music", "click", "drag")
+DESKTOP_IMAGE_SIZE = 512
 DESKTOP_PRESETS = {"cat": "猫咪", "dog": "狗狗", "bird": "鹦鹉"}
 
 
@@ -139,9 +140,10 @@ def _prepare_transparent(source: Path, target: Path, species: str) -> None:
     """将模型成品转为统一尺寸的透明 PNG 或 VP9 WebM，并检查主体和透明边缘。"""
     color = DESKTOP_CHROMA[species]
     channel = "blue" if species == "bird" else "green"
+    size = DESKTOP_IMAGE_SIZE if target.suffix == ".png" else DESKTOP_VIDEO_SIZE
     filters = (
-        "scale=512:512:force_original_aspect_ratio=decrease:force_divisible_by=2,"
-        f"pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x{color},setsar=1,format=rgba,"
+        f"scale={size}:{size}:force_original_aspect_ratio=decrease:force_divisible_by=2,"
+        f"pad={size}:{size}:(ow-iw)/2:(oh-ih)/2:color=0x{color},setsar=1,format=rgba,"
         f"colorkey=0x{color}:0.22:0.13,despill=type={channel}"
     )
     temporary = target.with_suffix(f".part{target.suffix}")

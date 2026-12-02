@@ -108,13 +108,14 @@ function createImageSelection(): ImageSelection {
   return { file: null, source: null, previewUrl: "", label: "" };
 }
 
-function createSceneDraft() {
+function createSceneDraft(targetScene: DebugScene = "wallpaper") {
+  const isDesk = targetScene === "desktop";
   const comfyImage: ComfyUIImageParams = {
     base_url: "http://127.0.0.1:18188",
     prompt: "",
     auto_prefix_prompt: true,
-    width: 2560,
-    height: 1440,
+    width: isDesk ? 1024 : 2560,
+    height: isDesk ? 1024 : 1440,
     seed: 49,
     steps: 6,
     cfg: 1,
@@ -137,10 +138,10 @@ function createSceneDraft() {
     soundscape: "None.",
     non_diegetic_music: "None.",
     use_same_last_frame: true,
-    sample_width: 1344,
-    sample_height: 768,
-    output_width: 1920,
-    output_height: 1080,
+    sample_width: isDesk ? 384 : 1344,
+    sample_height: isDesk ? 384 : 768,
+    output_width: isDesk ? 384 : 1920,
+    output_height: isDesk ? 384 : 1080,
     fps: 24,
     duration_seconds: 4,
     model_frames: null,
@@ -195,7 +196,7 @@ function createSceneDraft() {
 }
 
 // 两个场景共用表单结构和执行入口，各自保留参考图、提示词与参数草稿。
-const sceneDrafts = reactive({ wallpaper: createSceneDraft(), desktop: createSceneDraft() });
+const sceneDrafts = reactive({ wallpaper: createSceneDraft("wallpaper"), desktop: createSceneDraft("desktop") });
 const dragVideoPrimary = reactive(createImageSelection()); // 与音乐和点击用的待机图分开保存。
 const draft = computed(() => sceneDrafts[scene.value]);
 const comfyImage = computed(() => draft.value.comfyImage);
@@ -453,8 +454,14 @@ function applyDefaultsFromMeta(data: DebugMeta) {
   Object.assign(wall.comfyVideo, data.comfyui.video_defaults);
   Object.assign(wall.klingImage, data.kling.image_defaults);
   Object.assign(wall.klingVideo, data.kling.video_defaults);
-  Object.assign(desktop.comfyImage, data.comfyui.image_defaults, { prompt: "" });
-  Object.assign(desktop.comfyVideo, data.comfyui.video_defaults, { prompt: "" });
+  Object.assign(desktop.comfyImage, data.comfyui.image_defaults, { prompt: "", width: 1024, height: 1024 });
+  Object.assign(desktop.comfyVideo, data.comfyui.video_defaults, {
+    prompt: "",
+    sample_width: 384,
+    sample_height: 384,
+    output_width: 384,
+    output_height: 384,
+  });
   Object.assign(desktop.klingImage, data.kling.image_defaults, { prompt: "" });
   Object.assign(desktop.klingVideo, data.kling.video_defaults, { prompt: "" });
   for (const media of ["image", "video"] as const) delete desktop.appliedKlingPresets[media];
