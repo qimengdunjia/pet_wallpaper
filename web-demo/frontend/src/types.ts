@@ -133,7 +133,7 @@ export type DebugMediaType = "image" | "video";
 export type DebugScene = "wallpaper" | "desktop";
 export type DebugPreset =
   | "portrait" | "idle" | "idle-video" | "left" | "center" | "right"
-  | "desktop-idle" | "desktop-music" | "desktop-click" | "desktop-drag";
+  | "desktop-idle" | "desktop-drag-pose" | "desktop-music" | "desktop-click" | "desktop-drag";
 export type DebugRunStatus = "queued" | "running" | "ready" | "failed" | "cancelled";
 
 export interface ComfyUIImageParams {
@@ -314,6 +314,7 @@ export interface DebugRun {
   provider: DebugProvider;
   media_type: DebugMediaType;
   scene?: DebugScene; // 未标记场景的历史任务使用壁纸调试台。
+  preset?: DebugPreset | null; // 用于区分待机图与拖动姿势图的复用入口。
   preset_label: string;
   status: DebugRunStatus;
   stage: string;

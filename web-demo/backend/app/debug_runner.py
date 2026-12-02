@@ -70,10 +70,16 @@ DebugMediaType = Literal["image", "video"]
 DebugScene = Literal["wallpaper", "desktop"]
 DebugPreset = Literal[
     "portrait", "idle", "idle-video", "left", "center", "right",
-    "desktop-idle", "desktop-music", "desktop-click", "desktop-drag",
+    "desktop-idle", "desktop-drag-pose", "desktop-music", "desktop-click", "desktop-drag",
 ]
 
+DESKTOP_IMAGE_PRESETS = {"desktop-idle", "desktop-drag-pose"}
 DESKTOP_SPECIES_NAMES = {"cat": "猫咪", "dog": "狗狗", "bird": "鸟"}
+DESKTOP_DRAG_POSES = {
+    "cat": "猫咪已被轻柔提起，身体悬空，四肢自然向下放松，两只前爪略弯，尾巴自然下垂。",
+    "dog": "狗狗已被轻柔提起，身体悬空，四条腿自然向下放松，脚掌离地，尾巴自然下垂。",
+    "bird": "鸟已在空中悬停，双翼向两侧展开，翼尖完整可见，脚爪收在腹部附近。",
+}
 DESKTOP_MOVES = {
     "desktop-music": ("音乐播放", {
         "cat": "猫咪放松闭眼，头部和肩膀在原位跟随均匀节拍轻轻左右摆动，四爪稳定着地。",
@@ -86,9 +92,9 @@ DESKTOP_MOVES = {
         "bird": "鸟向前探头，短促张合鸟喙两次呈鸣叫状，随后收回脖子站稳。",
     }),
     "desktop-drag": ("拖动宠物", {
-        "cat": "猫咪从待机姿势被轻轻提起，自然悬空，四条腿依次轻摆，身体轻微摇晃，随后落回原位。",
-        "dog": "狗狗从待机姿势被轻轻提起，自然悬空，四肢和尾巴自然晃动，随后落回原位。",
-        "bird": "鸟从原位起飞，展开双翼连续拍动并短暂悬停，随后落回原位收翼站稳。",
+        "cat": "猫咪在拖动姿势的高度悬空，四条腿交替轻摆，躯干和尾巴小幅晃动，最后回到首帧的悬空姿势。",
+        "dog": "狗狗全程悬空，四肢自然轻摆，耳朵与尾巴随身体轻晃，最后回到首帧的悬空姿势。",
+        "bird": "鸟保持空中悬停，在原位连贯拍动双翼，最后回到首帧的展翅姿势。",
     }),
 }
 
@@ -375,44 +381,53 @@ class PresetPromptRequest(BaseModel):
     def check_desktop_preset(self) -> "PresetPromptRequest":
         """校验桌宠预设的媒体类型及壁纸物种，返回当前请求。"""
         if self.preset.startswith("desktop-"):
-            expected = "image" if self.preset == "desktop-idle" else "video"
+            expected = "image" if self.preset in DESKTOP_IMAGE_PRESETS else "video"
             if self.media_type != expected:
-                raise ValueError("桌宠待机图请选择图片生成，桌宠动作请选择视频生成")
+                raise ValueError("桌宠图像预设请选择图片生成，动作预设请选择视频生成")
         elif self.species == "bird":
             raise ValueError("鸟类预设仅用于桌宠调试")
         return self
 
 
 def _build_desktop_preset(req: PresetPromptRequest) -> dict[str, Any]:
-    """为桌宠待机图和三种动作生成统一绿幕提示词；按分支推荐方形画面参数。"""
+    """生成桌宠图像与动作预设，使用方形绿幕和对应动作的首尾姿势。"""
     name = DESKTOP_SPECIES_NAMES[req.species]
     background = "背景始终为均匀的纯绿 #00FF00，主体四周保留抠像留白，无渐变、地面投影或绿光溢色。"
-    if req.preset == "desktop-idle":
+    if req.preset in DESKTOP_IMAGE_PRESETS:
         refs = KLING_IMAGE_4_REFS if req.model_name == "kling-4.0" else KLING_IMAGE_REFS
         reference = refs[0] if req.provider == "kling" else "<Picture 1>"
-        pose = "翅膀收在身侧，双脚自然站稳" if req.species == "bird" else "自然坐稳，身体与四肢完整可见"
+        drag_pose = req.preset == "desktop-drag-pose"
+        image_label = "拖动姿势图" if drag_pose else "待机图"
+        if drag_pose:
+            pose = DESKTOP_DRAG_POSES[req.species]
+        else:
+            pose = "翅膀收在身侧，双脚自然站稳。" if req.species == "bird" else "自然坐稳，身体与四肢完整可见。"
         return {
             "prompt": (
                 f"以 {reference} 中的{name}为唯一主体，保留其头脸、配色、花纹和材质。"
-                f"方形全身构图，正面平视，宠物居中，{pose}。主体约占画面高度 65%，"
-                f"头顶和脚底保留活动余量。{background}画面中只有宠物，无道具、文字、水印。"
+                f"方形全身构图，正面平视，宠物居中。{pose}主体约占画面高度 65%，"
+                f"头顶、脚底及身体两侧保留活动余量。{background}画面中只有宠物，无手部、道具、文字、水印。"
             ),
             "recommended_params": {"width": 1024, "height": 1024} if req.provider == "comfyui" else {"aspect_ratio": "1:1"},
             "secondary_source": None,
-            "preset_label": f"桌宠 · 待机图 · {name}",
+            "preset_label": f"桌宠 · {image_label} · {name}",
         }
 
     label, moves = DESKTOP_MOVES[req.preset]
-    source_prompt = req.source_prompt or (
-        f"首帧 <Picture 1> 与尾帧 <Picture 2> 使用同一张待机图。严格沿用{name}的外观、比例、毛色和拍摄视角。"
-        f"{background}固定相机，宠物始终完整入画，无道具、文字、水印或外部手部入镜。\n"
+    dragging = req.preset == "desktop-drag"
+    anchor = "拖动姿势图" if dragging else "待机图"
+    motion = moves[req.species] if dragging else (
         f"从待机自然起动：{moves[req.species]}动作结束时回到首帧对应的原位与待机姿态。"
-        "无背景音乐、无对话、无字幕。"
+    )
+    source_prompt = req.source_prompt or (
+        f"首帧 <Picture 1> 与尾帧 <Picture 2> 使用同一张{anchor}。严格沿用{name}的外观、比例、毛色和拍摄视角。"
+        f"{background}固定相机，宠物始终完整入画，无道具、文字、水印或外部手部入镜。\n"
+        f"{motion}无背景音乐、无对话、无字幕。"
     )
     prompt = source_prompt
     if req.provider == "kling":
         prompt = normalize_kling_video_prompt(
-            source_prompt, model=req.model_name or "kling-3.0", last_frame_mode=req.last_frame_mode,
+            source_prompt, model=req.model_name or "kling-3.0", last_frame_mode="same" if dragging else req.last_frame_mode,
         )
     return {
         "prompt": prompt,

@@ -26,6 +26,7 @@ from .debug_runner import (
     ComfyUIVideoParams,
     DebugMediaType,
     DebugProvider,
+    DebugPreset,
     DebugRunConflict,
     DebugRunner,
     DebugScene,
@@ -302,11 +303,13 @@ def serialize_debug_run(run: dict, session_id: str = "default") -> dict:
 
     params = dict(run["params"])
     scene = params.pop("_debug_scene", "wallpaper")  # 老任务没有场景字段，按壁纸调试记录读取。
+    preset = params.pop("_debug_preset", None)  # 记录图片用途，供结果一键复用。
     return {
         "id": run_id,
         "provider": run["provider"],
         "media_type": run["media_type"],
         "scene": scene,
+        "preset": preset,
         "preset_label": run["preset_label"],
         "status": run["status"],
         "stage": run["stage"],
@@ -475,6 +478,7 @@ def create_app(
         media_type: DebugMediaType = Form(...),
         scene: DebugScene = Form(default="wallpaper"),
         params_json: str = Form(...),
+        preset: DebugPreset | None = Form(default=None),
         preset_label: str = Form(default=""),
         primary_source: str | None = Form(default=None),
         secondary_source: str | None = Form(default=None),
@@ -494,6 +498,10 @@ def create_app(
             raise HTTPException(422, f"调试参数 JSON 格式无效：{exc}") from exc
 
         try:
+            if scene == "desktop" and preset:
+                if not preset.startswith("desktop-"):
+                    raise ValueError("请选择桌宠预设")
+                PresetPromptRequest(provider=provider, media_type=media_type, preset=preset)
             if provider == "comfyui" and media_type == "image":
                 validated_params = ComfyUIImageParams.model_validate(raw_params)
                 endpoint = validate_http_endpoint(validated_params.base_url or config.comfyui_base_url)
@@ -521,6 +529,21 @@ def create_app(
             raise HTTPException(422, f"调试参数不合法：{first_msg}") from exc
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
+
+        if scene == "desktop" and preset == "desktop-drag":
+            if (provider == "comfyui" and not normalized_params["use_same_last_frame"]) or (
+                provider == "kling" and normalized_params["last_frame_mode"] != "same"
+            ):
+                raise HTTPException(422, "拖动宠物视频的首尾帧需复用同一张拖动姿势图")
+            source = (primary_source or "").strip()
+            if primary_file is None and source.startswith("debug-output:"):
+                source_id = source.split(":", 2)[1]
+                source_run = db.get_debug_run(session_id, source_id)
+                if source_run and (
+                    source_run["params"].get("_debug_preset") == "desktop-idle"
+                    or source_run["preset_label"].startswith("桌宠 · 待机图")
+                ):
+                    raise HTTPException(422, "请为拖动视频选择拖动姿势图，当前参考图是待机图")
 
         run_id = uuid.uuid4().hex
         try:
@@ -586,6 +609,8 @@ def create_app(
         if scene == "desktop":
             # 场景随历史参数落盘，供应商请求仍由现有参数模型组装。
             normalized_params["_debug_scene"] = scene
+            if preset:
+                normalized_params["_debug_preset"] = preset
         run = db.create_debug_run(
             run_id=run_id,
             session_id=session_id,

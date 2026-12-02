@@ -57,6 +57,16 @@ const mediaType = ref<DebugMediaType>("image");
 
 const imagePresetKind = ref<"portrait" | "idle">("idle");
 const videoPresetKind = ref<"idle-video" | "left" | "center" | "right">("idle-video");
+const desktopImageSlots = [
+  { id: "desktop-idle", label: "待机图 (1:1)" },
+  { id: "desktop-drag-pose", label: "拖动姿势图 (1:1)" },
+] as const;
+type DesktopImagePreset = typeof desktopImageSlots[number]["id"];
+const desktopImagePresets = reactive<Record<DebugProvider, DesktopImagePreset>>({
+  comfyui: "desktop-idle",
+  kling: "desktop-idle",
+});
+const desktopImagePreset = computed(() => desktopImagePresets[provider.value]);
 const wallpaperVideoSlots = [
   { id: "idle-video", label: "待机" },
   { id: "left", label: "左侧" },
@@ -185,6 +195,7 @@ function createSceneDraft() {
 
 // 两个场景共用表单结构和执行入口，各自保留参考图、提示词与参数草稿。
 const sceneDrafts = reactive({ wallpaper: createSceneDraft(), desktop: createSceneDraft() });
+const dragVideoPrimary = reactive(createImageSelection()); // 与音乐和点击用的待机图分开保存。
 const draft = computed(() => sceneDrafts[scene.value]);
 const comfyImage = computed(() => draft.value.comfyImage);
 const comfyVideo = computed(() => draft.value.comfyVideo);
@@ -222,11 +233,17 @@ let studioActive = true;
 
 const isUnlocked = computed(() => Boolean(systemState.settingsToken && meta.value));
 const isDesktop = computed(() => scene.value === "desktop");
+const desktopPreset = computed(() => mediaType.value === "image" ? desktopImagePreset.value : desktopVideoPreset.value);
+const isDragVideo = computed(() => isDesktop.value && desktopPreset.value === "desktop-drag");
+const klingTailMode = computed(() => isDragVideo.value ? "same" : klingVideo.value.last_frame_mode);
 const activePresetLabel = computed(() => draft.value.presetLabels[`${provider.value}:${mediaType.value}`] || "");
 const referenceSamples = computed(() => (meta.value?.samples ?? [])
   .filter((sample) => isDesktop.value || sample.id !== "sample:bird"));
 
-const activePrimary = computed(() => (mediaType.value === "image" ? imagePrimary.value : videoPrimary.value));
+const activePrimary = computed(() => {
+  if (mediaType.value === "image") return imagePrimary.value;
+  return isDragVideo.value ? dragVideoPrimary : videoPrimary.value;
+});
 const activeSecondary = computed(() => (mediaType.value === "image" ? imageSecondary.value : videoSecondary.value));
 
 const activePrompt = computed({
@@ -256,6 +273,7 @@ const promptGuide = computed(() => {
 
 const showSecondaryPicker = computed(() => {
   if (mediaType.value === "image") return true;
+  if (isDragVideo.value) return false;
   if (provider.value === "comfyui") return !comfyVideo.value.use_same_last_frame;
   return klingVideo.value.last_frame_mode === "custom";
 });
@@ -536,7 +554,7 @@ async function applyPreset(silent = false) {
   applyingPreset.value = true;
   const seq = ++presetSyncSeq;
   const selectedPreset: DebugPreset = isDesktop.value
-    ? mediaType.value === "image" ? "desktop-idle" : desktopVideoPreset.value
+    ? desktopPreset.value
     : mediaType.value === "image" ? imagePresetKind.value : videoPresetKind.value;
   const baseRequest = {
     provider: provider.value,
@@ -548,7 +566,7 @@ async function applyPreset(silent = false) {
     include_decoration_constraint: includeDecorationConstraint.value,
   };
   const modelName = baseRequest.media_type === "image" ? klingImage.value.model_name : klingVideo.value.model;
-  const tailMode = baseRequest.media_type === "video" ? klingVideo.value.last_frame_mode : undefined;
+  const tailMode = baseRequest.media_type === "video" ? klingTailMode.value : undefined;
   try {
     const res = await fetchDebugPresetPrompt(systemState.settingsToken, {
       ...baseRequest,
@@ -615,8 +633,14 @@ function fillDesktopDefault() {
   if (isDesktop.value && isUnlocked.value && !activePrompt.value.trim()) void applyPreset(true);
 }
 
+function selectDesktopImagePreset(preset: DesktopImagePreset) {
+  desktopImagePresets[provider.value] = preset;
+  void applyPreset(true);
+}
+
 function selectDesktopVideoPreset(preset: DesktopVideoPreset) {
   desktopVideoPresets[provider.value] = preset;
+  submitError.value = "";
   void applyPreset(true);
 }
 
@@ -689,7 +713,9 @@ async function handleSubmit() {
   const primary = activePrimary.value;
   const secondary = activeSecondary.value;
   if (!primary.file && !primary.source) {
-    submitError.value = mediaType.value === "image" ? "请先上传或选择主参考图" : "请先上传或选择视频首帧图";
+    submitError.value = isDragVideo.value
+      ? "请先生成或上传拖动姿势图"
+      : mediaType.value === "image" ? "请先上传或选择主参考图" : "请先上传或选择视频首帧图";
     return;
   }
 
@@ -703,6 +729,7 @@ async function handleSubmit() {
     } else if (provider.value === "comfyui" && mediaType.value === "video") {
       paramsPayload = {
         ...comfyVideo.value,
+        use_same_last_frame: isDragVideo.value || comfyVideo.value.use_same_last_frame,
         model_frames: comfyVideo.value.model_frames ? Number(comfyVideo.value.model_frames) : null,
         custom_workflow: parseOptionalJson(advancedJson.value.comfyVideo, "自定义 Workflow JSON"),
       };
@@ -718,6 +745,7 @@ async function handleSubmit() {
         : undefined;
       paramsPayload = {
         ...klingVideo.value,
+        last_frame_mode: klingTailMode.value,
         prompt: source ?? klingVideo.value.prompt,
         extra_settings: parseOptionalJson(advancedJson.value.klingVideo, "附加视频设置 JSON"),
       };
@@ -735,8 +763,7 @@ async function handleSubmit() {
 
   const sendSecondary = showSecondaryPicker.value && Boolean(secondary.file || secondary.source);
   if (
-    ((provider.value === "comfyui" && mediaType.value === "video" && !comfyVideo.value.use_same_last_frame) ||
-      (provider.value === "kling" && mediaType.value === "video" && klingVideo.value.last_frame_mode === "custom")) &&
+    mediaType.value === "video" && showSecondaryPicker.value &&
     !sendSecondary
   ) {
     submitError.value = "已启用自定义尾帧，请上传或选择尾帧参考图";
@@ -752,6 +779,7 @@ async function handleSubmit() {
       provider: provider.value,
       mediaType: mediaType.value,
       scene: scene.value,
+      preset: isDesktop.value ? desktopPreset.value : undefined,
       params: paramsPayload,
       presetLabel: label,
       primaryFile: primary.file,
@@ -813,13 +841,25 @@ function useOutputAsImage(
 ) {
   if (!output.source_ref) return;
   mediaType.value = targetMedia;
+  if (isDesktop.value && slot === "primary") {
+    if (targetMedia === "video") {
+      const usesDragPose = run.preset === "desktop-drag-pose";
+      const nextPreset = usesDragPose ? "desktop-drag"
+        : desktopVideoPreset.value === "desktop-drag" ? "desktop-music" : desktopVideoPreset.value;
+      if (provider.value === "comfyui" && !usesDragPose) comfyVideo.value.use_same_last_frame = true;
+      if (provider.value === "kling" && !usesDragPose) klingVideo.value.last_frame_mode = "same";
+      if (nextPreset !== desktopVideoPreset.value || !activePrompt.value.trim()) selectDesktopVideoPreset(nextPreset);
+    } else if (run.preset !== "desktop-drag-pose") {
+      selectDesktopImagePreset("desktop-drag-pose");
+    }
+  }
   const target =
     targetMedia === "image"
       ? slot === "primary"
         ? imagePrimary.value
         : imageSecondary.value
       : slot === "primary"
-        ? videoPrimary.value
+        ? activePrimary.value
         : videoSecondary.value;
   setSelectionSource(
     target,
@@ -837,7 +877,7 @@ function useOutputAsImage(
         ? "生图主参考图"
         : "生图第二参考图"
       : slot === "primary"
-        ? "视频首帧"
+        ? isDesktop.value ? "视频首尾帧" : "视频首帧"
         : "视频尾帧";
   showToast(`已将该图片设为${slotName}`, "success", 2200);
 }
@@ -848,6 +888,16 @@ function restoreRunToForm(run: DebugRun) {
   applyingPreset.value = false;
   provider.value = run.provider;
   mediaType.value = run.media_type;
+  const legacyDrag = isDesktop.value && !run.preset && run.media_type === "video"
+    && run.preset_label.startsWith("桌宠 · 拖动宠物");
+  if (isDesktop.value && run.media_type === "image") {
+    desktopImagePresets[run.provider] = run.preset === "desktop-drag-pose" ? "desktop-drag-pose" : "desktop-idle";
+  } else if (isDesktop.value) {
+    const matchingSlot = desktopVideoSlots.find((slot) =>
+      run.preset ? slot.id === run.preset : run.preset_label.startsWith(`桌宠 · ${slot.label}`),
+    );
+    desktopVideoPresets[run.provider] = matchingSlot?.id ?? "desktop-music";
+  }
   draft.value.presetLabels[`${run.provider}:${run.media_type}`] = run.preset_label || "";
   const p = run.params || {};
   if (run.provider === "kling") {
@@ -872,7 +922,14 @@ function restoreRunToForm(run: DebugRun) {
     advancedJson.value.klingVideo = extra_settings ? JSON.stringify(extra_settings, null, 2) : "";
   }
 
-  const targetPrimary = run.media_type === "image" ? imagePrimary.value : videoPrimary.value;
+  if (legacyDrag) {
+    // 旧拖动任务是从待机起动，回填时重新应用悬空版本，避免把旧待机图写进拖动槽位。
+    void applyPreset(true);
+    showToast("已回填参数，请选择拖动姿势图", "info", 2200);
+    return;
+  }
+
+  const targetPrimary = activePrimary.value;
   const targetSecondary = run.media_type === "image" ? imageSecondary.value : videoSecondary.value;
   if (run.inputs.primary) {
     setSelectionSource(
@@ -963,7 +1020,7 @@ async function syncKlingPresetPromptOnModelChange() {
   if (activePrompt.value !== last.prompt) return;
 
   const modelName = targetMedia === "image" ? klingImage.value.model_name : klingVideo.value.model;
-  const tailMode = targetMedia === "video" ? klingVideo.value.last_frame_mode : undefined;
+  const tailMode = targetMedia === "video" ? klingTailMode.value : undefined;
   if (last.model_name === modelName && last.last_frame_mode === tailMode) return;
   const seq = ++presetSyncSeq;
   const targetPromptBefore = last.prompt;
@@ -976,7 +1033,7 @@ async function syncKlingPresetPromptOnModelChange() {
     });
     if (seq !== presetSyncSeq || provider.value !== "kling" || mediaType.value !== targetMedia) return;
     if (targetMedia === "image" ? klingImage.value.model_name !== modelName
-      : klingVideo.value.model !== modelName || klingVideo.value.last_frame_mode !== tailMode) return;
+      : klingVideo.value.model !== modelName || klingTailMode.value !== tailMode) return;
     if (activePrompt.value !== targetPromptBefore) return;
     setPromptForTarget("kling", targetMedia, res.prompt);
     appliedKlingPresets.value[targetMedia] = {
@@ -989,7 +1046,7 @@ async function syncKlingPresetPromptOnModelChange() {
 }
 
 watch(
-  () => [provider.value, mediaType.value, klingImage.value.model_name, klingVideo.value.model, klingVideo.value.last_frame_mode],
+  () => [provider.value, mediaType.value, klingImage.value.model_name, klingVideo.value.model, klingTailMode.value],
   () => {
     void syncKlingPresetPromptOnModelChange();
   },
@@ -1172,8 +1229,16 @@ onBeforeUnmount(() => {
               </div>
 
               <div v-if="isDesktop && mediaType === 'image'" class="mini-segment" role="group" aria-label="图片类型">
-                <button type="button" aria-pressed="true" data-testid="preset-desktop-idle" :disabled="applyingPreset" @click="applyPreset()">
-                  待机图 (1:1)
+                <button
+                  v-for="slot in desktopImageSlots"
+                  :key="slot.id"
+                  type="button"
+                  :aria-pressed="desktopImagePreset === slot.id"
+                  :data-testid="`preset-${slot.id}`"
+                  :disabled="applyingPreset"
+                  @click="selectDesktopImagePreset(slot.id)"
+                >
+                  {{ slot.label }}
                 </button>
               </div>
               <div v-else-if="isDesktop" class="mini-segment" role="group" aria-label="视频动作槽位">
@@ -1265,13 +1330,14 @@ onBeforeUnmount(() => {
           <section class="card-section">
             <div class="section-head">
               <h2>{{ mediaType === "image" ? "参考图输入" : "首尾帧参考图" }}</h2>
-              <span v-if="mediaType === 'video' && provider === 'comfyui'" class="inline-check">
+              <span v-if="isDragVideo" class="badge-hint">首尾帧复用拖动姿势图</span>
+              <span v-else-if="mediaType === 'video' && provider === 'comfyui'" class="inline-check">
                 <label class="check-row">
                   <input v-model="comfyVideo.use_same_last_frame" type="checkbox" />
                   <span>尾帧复用首帧</span>
                 </label>
               </span>
-              <span v-if="mediaType === 'video' && provider === 'kling'" class="inline-check">
+              <span v-else-if="mediaType === 'video' && provider === 'kling'" class="inline-check">
                 <select
                   v-model="klingVideo.last_frame_mode"
                   class="input-field compact-input"
@@ -1289,7 +1355,12 @@ onBeforeUnmount(() => {
               <!-- 主参考图 -->
               <div class="image-slot">
                 <div class="slot-title">
-                  <strong>{{ mediaType === "image" ? "主参考图（宠物原照）" : "首帧参考图（待机图）" }}</strong>
+                  <strong>{{
+                    isDragVideo ? "拖动姿势图（首尾帧）"
+                      : mediaType === "video" ? "首帧参考图（待机图）"
+                      : isDesktop && desktopImagePreset === "desktop-drag-pose" ? "主参考图（待机图或原照）"
+                      : "主参考图（宠物原照）"
+                  }}</strong>
                   <button
                     class="link-btn"
                     type="button"
@@ -1308,13 +1379,16 @@ onBeforeUnmount(() => {
 
                 <div class="thumb-box" @click="primaryFileInput?.click()">
                   <img v-if="activePrimary.previewUrl" :src="activePrimary.previewUrl" alt="主参考图预览" />
-                  <span v-else class="thumb-placeholder">点击上传或从下方选择样例</span>
+                  <span v-else class="thumb-placeholder">{{
+                    isDragVideo ? "上传拖动姿势图，或从生图结果设为拖动首尾帧" : "点击上传或从下方选择样例"
+                  }}</span>
                 </div>
                 <div class="slot-caption" :title="activePrimary.label">
                   {{ activePrimary.label || "未选择" }}
                 </div>
 
                 <select
+                  v-if="!isDragVideo"
                   class="input-field compact-input"
                   :value="activePrimary.source || ''"
                   aria-label="快捷选择主参考图"
@@ -1945,11 +2019,15 @@ onBeforeUnmount(() => {
                         class="chip-btn"
                         type="button"
                         data-testid="use-as-video-first"
+                        :disabled="applyingPreset"
                         @click="useOutputAsImage(selectedRun, out, 'video', 'primary')"
                       >
-                        设为视频首帧
+                        {{ isDesktop
+                          ? selectedRun.preset === "desktop-drag-pose" ? "设为拖动首尾帧" : "设为待机首尾帧"
+                          : "设为视频首帧" }}
                       </button>
                       <button
+                        v-if="!isDesktop"
                         class="chip-btn"
                         type="button"
                         @click="useOutputAsImage(selectedRun, out, 'video', 'secondary')"
@@ -1959,9 +2037,11 @@ onBeforeUnmount(() => {
                       <button
                         class="chip-btn"
                         type="button"
+                        :disabled="applyingPreset"
                         @click="useOutputAsImage(selectedRun, out, 'image', 'primary')"
                       >
-                        设为生图主参考
+                        {{ isDesktop && selectedRun.preset !== "desktop-drag-pose"
+                          ? "用于生成拖动姿势图" : "设为生图主参考" }}
                       </button>
                     </div>
                   </template>

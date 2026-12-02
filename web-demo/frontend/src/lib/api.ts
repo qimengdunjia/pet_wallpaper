@@ -303,6 +303,7 @@ export async function submitDebugRun(
     provider: DebugProvider;
     mediaType: DebugMediaType;
     scene?: DebugScene;
+    preset?: DebugPreset;
     params: Record<string, unknown>;
     presetLabel?: string;
     primaryFile?: File | null;
@@ -315,6 +316,7 @@ export async function submitDebugRun(
   form.append("provider", input.provider);
   form.append("media_type", input.mediaType);
   if (input.scene) form.append("scene", input.scene);
+  if (input.preset) form.append("preset", input.preset);
   form.append("params_json", JSON.stringify(input.params));
   if (input.presetLabel) form.append("preset_label", input.presetLabel);
   if (input.primaryFile) {

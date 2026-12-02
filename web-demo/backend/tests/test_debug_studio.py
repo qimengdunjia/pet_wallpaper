@@ -167,6 +167,29 @@ def test_debug_endpoints_require_settings_token_and_return_meta_and_presets(tmp_
         assert "全程沿用首尾帧的背景颜色" in vid_with["prompt"]
         assert "全程沿用首尾帧的背景颜色" not in vid_without["prompt"]
 
+        # 拖动图和拖动视频沿用悬空姿势，Kling 保留首尾帧引用。
+        for provider in ("comfyui", "kling"):
+            drag_pose = client.post("/api/debug/preset-prompt", headers=headers, json={
+                "provider": provider, "media_type": "image", "preset": "desktop-drag-pose", "species": "dog",
+                "model_name": "kling-4.0",
+            })
+            assert drag_pose.status_code == 200
+            assert "身体悬空" in drag_pose.json()["prompt"]
+            drag_motion = client.post("/api/debug/preset-prompt", headers=headers, json={
+                "provider": provider, "media_type": "video", "preset": "desktop-drag", "species": "dog",
+                "model_name": "kling-4.0",
+            })
+            assert drag_motion.status_code == 200
+            assert "同一张拖动姿势图" in drag_motion.json()["prompt"]
+            assert "回到首帧的悬空姿势" in drag_motion.json()["prompt"]
+            params = {"prompt": drag_motion.json()["prompt"], "use_same_last_frame": False, "last_frame_mode": "none"}
+            rejected = client.post("/api/debug/runs", headers=headers, data={
+                "provider": provider, "media_type": "video", "scene": "desktop", "preset": "desktop-drag",
+                "params_json": json.dumps(params), "primary_source": "sample:dog",
+            })
+            assert rejected.status_code == 422
+            assert "复用同一张拖动姿势图" in rejected.json()["detail"]
+
 
 def test_kling_debug_meta_presets_and_submission_normalize_picture_refs(tmp_path: Path):
     """验证默认模板含 ComfyUI <Picture 1> 时，可灵调试台初始化、套用预设及提交均自动转换引用格式。"""
