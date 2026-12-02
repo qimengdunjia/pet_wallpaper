@@ -1,4 +1,4 @@
-<!-- 文件用途：提供 ComfyUI 与可灵（Kling）分支的图片与视频独立调试台，支持模型、提示词、参数和参考图的自由修改与结果验收。 -->
+<!-- 文件用途：在壁纸与桌宠场景中调试 ComfyUI 和 Kling 的图片、视频参数与结果。 -->
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import backIcon from "@/assets/mastergo/back-chevron.svg";
@@ -27,11 +27,12 @@ import type {
   DebugPreset,
   DebugProvider,
   DebugRun,
+  DebugScene,
+  DesktopPetSpecies,
   DecorationAccessory,
   DecorationBackground,
   KlingImageParams,
   KlingVideoParams,
-  Species,
 } from "@/types";
 
 interface ImageSelection {
@@ -50,22 +51,38 @@ const meta = ref<DebugMeta | null>(null);
 const comfyInfo = ref<ComfyUIInfoResponse | null>(null);
 const probingComfy = ref(false);
 
+const scene = ref<DebugScene>("wallpaper");
 const provider = ref<DebugProvider>("comfyui");
 const mediaType = ref<DebugMediaType>("image");
 
-const presetSpecies = ref<Species>("cat");
 const imagePresetKind = ref<"portrait" | "idle">("idle");
 const videoPresetKind = ref<"idle-video" | "left" | "center" | "right">("idle-video");
+const wallpaperVideoSlots = [
+  { id: "idle-video", label: "待机" },
+  { id: "left", label: "左侧" },
+  { id: "center", label: "中央" },
+  { id: "right", label: "右侧" },
+] as const;
+const desktopVideoSlots = [
+  { id: "desktop-music", label: "音乐播放" },
+  { id: "desktop-click", label: "点击宠物" },
+  { id: "desktop-drag", label: "拖动宠物" },
+] as const;
+type DesktopVideoPreset = typeof desktopVideoSlots[number]["id"];
+const desktopVideoPresets = reactive<Record<DebugProvider, DesktopVideoPreset>>({
+  comfyui: "desktop-music",
+  kling: "desktop-music",
+});
+const desktopVideoPreset = computed(() => desktopVideoPresets[provider.value]);
 const presetBackground = ref<DecorationBackground>("blue");
 const presetAccessory = ref<DecorationAccessory>("none");
 const includeDecorationConstraint = ref(true);
-const activePresetLabel = ref("");
 const applyingPreset = ref(false);
 interface AppliedKlingPreset {
   provider: "kling";
   media_type: DebugMediaType;
   preset: DebugPreset;
-  species: Species;
+  species: DesktopPetSpecies;
   background: DecorationBackground;
   accessory: DecorationAccessory;
   include_decoration_constraint: boolean;
@@ -74,91 +91,116 @@ interface AppliedKlingPreset {
   model_name: string;
   last_frame_mode?: KlingVideoParams["last_frame_mode"];
 }
-const appliedKlingPresets = reactive<Partial<Record<DebugMediaType, AppliedKlingPreset>>>({});
 let presetSyncSeq = 0;
 
-const comfyImage = reactive<ComfyUIImageParams>({
-  base_url: "http://127.0.0.1:18188",
-  prompt: "",
-  auto_prefix_prompt: true,
-  width: 2560,
-  height: 1440,
-  seed: 49,
-  steps: 6,
-  cfg: 1,
-  sampler_name: "euler",
-  scheduler: "simple",
-  denoise: 1,
-  unet_name: "minimax_h3_image_pruned_int8_convrot.safetensors",
-  weight_dtype: "default",
-  clip_name: "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
-  clip_type: "minimax",
-  clip_device: "default",
-  vae_name: "minimax_h3_image_vae_fp16.safetensors",
-  flatten_secondary_rgba: true,
-});
+function createImageSelection(): ImageSelection {
+  return { file: null, source: null, previewUrl: "", label: "" };
+}
 
-const comfyVideo = reactive<ComfyUIVideoParams>({
-  base_url: "http://127.0.0.1:18188",
-  prompt: "",
-  wrap_timeline: true,
-  soundscape: "None.",
-  non_diegetic_music: "None.",
-  use_same_last_frame: true,
-  sample_width: 1344,
-  sample_height: 768,
-  output_width: 1920,
-  output_height: 1080,
-  fps: 24,
-  duration_seconds: 4,
-  model_frames: null,
-  seed: 49,
-  sampler_name: "lcm",
-  sigmas: "1.0, 0.972973, 0.923077, 0.8, 0.571429, 0.333333, 0.0",
-  upscale_method: "bicubic",
-  crop: "center",
-  resample_strategy: "uniform",
-  unet_name: "minimax_h3_fl2va_pruned_fp8_scaled.safetensors",
-  weight_dtype: "default",
-  lora_name: "pika_h3_flex_fl2va_v1_bf16.safetensors",
-  lora_strength: 1,
-  clip_name: "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
-  clip_type: "minimax",
-  clip_device: "default",
-  vae_name: "minimax_h3_video_vae_fp16.safetensors",
-});
+function createSceneDraft() {
+  const comfyImage: ComfyUIImageParams = {
+    base_url: "http://127.0.0.1:18188",
+    prompt: "",
+    auto_prefix_prompt: true,
+    width: 2560,
+    height: 1440,
+    seed: 49,
+    steps: 6,
+    cfg: 1,
+    sampler_name: "euler",
+    scheduler: "simple",
+    denoise: 1,
+    unet_name: "minimax_h3_image_pruned_int8_convrot.safetensors",
+    weight_dtype: "default",
+    clip_name: "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+    clip_type: "minimax",
+    clip_device: "default",
+    vae_name: "minimax_h3_image_vae_fp16.safetensors",
+    flatten_secondary_rgba: true,
+  };
 
-const klingImage = reactive<KlingImageParams>({
-  prompt: "",
-  auto_format_prompt: true,
-  model_name: "kling-v3-omni",
-  resolution: "2k",
-  aspect_ratio: "16:9",
-  n: 1,
-  result_type: "single",
-  flatten_secondary_rgba: true,
-});
+  const comfyVideo: ComfyUIVideoParams = {
+    base_url: "http://127.0.0.1:18188",
+    prompt: "",
+    wrap_timeline: true,
+    soundscape: "None.",
+    non_diegetic_music: "None.",
+    use_same_last_frame: true,
+    sample_width: 1344,
+    sample_height: 768,
+    output_width: 1920,
+    output_height: 1080,
+    fps: 24,
+    duration_seconds: 4,
+    model_frames: null,
+    seed: 49,
+    sampler_name: "lcm",
+    sigmas: "1.0, 0.972973, 0.923077, 0.8, 0.571429, 0.333333, 0.0",
+    upscale_method: "bicubic",
+    crop: "center",
+    resample_strategy: "uniform",
+    unet_name: "minimax_h3_fl2va_pruned_fp8_scaled.safetensors",
+    weight_dtype: "default",
+    lora_name: "pika_h3_flex_fl2va_v1_bf16.safetensors",
+    lora_strength: 1,
+    clip_name: "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+    clip_type: "minimax",
+    clip_device: "default",
+    vae_name: "minimax_h3_video_vae_fp16.safetensors",
+  };
 
-const klingVideo = reactive<KlingVideoParams>({
-  prompt: "",
-  auto_format_prompt: true,
-  model: "kling-3.0",
-  resolution: "1080p",
-  duration: 4,
-  last_frame_mode: "same",
-  multi_shot: false,
-});
+  const klingImage: KlingImageParams = {
+    prompt: "",
+    auto_format_prompt: true,
+    model_name: "kling-v3-omni",
+    resolution: "2k",
+    aspect_ratio: "16:9",
+    n: 1,
+    result_type: "single",
+    flatten_secondary_rgba: true,
+  };
 
+  const klingVideo: KlingVideoParams = {
+    prompt: "",
+    auto_format_prompt: true,
+    model: "kling-3.0",
+    resolution: "1080p",
+    duration: 4,
+    last_frame_mode: "same",
+    multi_shot: false,
+  };
+
+  return {
+    comfyImage, comfyVideo, klingImage, klingVideo,
+    imagePrimary: createImageSelection(),
+    imageSecondary: createImageSelection(),
+    videoPrimary: createImageSelection(),
+    videoSecondary: createImageSelection(),
+    advancedJson: { comfyImage: "", comfyVideo: "", klingImage: "", klingVideo: "" },
+    appliedKlingPresets: {} as Partial<Record<DebugMediaType, AppliedKlingPreset>>,
+    presetLabels: {} as Partial<Record<`${DebugProvider}:${DebugMediaType}`, string>>,
+    species: "cat" as DesktopPetSpecies,
+  };
+}
+
+// 两个场景共用表单结构和执行入口，各自保留参考图、提示词与参数草稿。
+const sceneDrafts = reactive({ wallpaper: createSceneDraft(), desktop: createSceneDraft() });
+const draft = computed(() => sceneDrafts[scene.value]);
+const comfyImage = computed(() => draft.value.comfyImage);
+const comfyVideo = computed(() => draft.value.comfyVideo);
+const klingImage = computed(() => draft.value.klingImage);
+const klingVideo = computed(() => draft.value.klingVideo);
+const imagePrimary = computed(() => draft.value.imagePrimary);
+const imageSecondary = computed(() => draft.value.imageSecondary);
+const videoPrimary = computed(() => draft.value.videoPrimary);
+const videoSecondary = computed(() => draft.value.videoSecondary);
+const appliedKlingPresets = computed(() => draft.value.appliedKlingPresets);
+const advancedJson = computed(() => draft.value.advancedJson);
+const presetSpecies = computed({
+  get: () => draft.value.species,
+  set: (species: DesktopPetSpecies) => { draft.value.species = species; },
+});
 const advancedOpen = ref(false);
-const comfyImageCustomJson = ref("");
-const comfyVideoCustomJson = ref("");
-const klingImageExtraJson = ref("");
-const klingVideoExtraJson = ref("");
-
-const imagePrimary = reactive<ImageSelection>({ file: null, source: null, previewUrl: "", label: "" });
-const imageSecondary = reactive<ImageSelection>({ file: null, source: null, previewUrl: "", label: "" });
-const videoPrimary = reactive<ImageSelection>({ file: null, source: null, previewUrl: "", label: "" });
-const videoSecondary = reactive<ImageSelection>({ file: null, source: null, previewUrl: "", label: "" });
 
 const primaryFileInput = ref<HTMLInputElement>();
 const secondaryFileInput = ref<HTMLInputElement>();
@@ -179,43 +221,47 @@ let pollEpoch = 0; // 停止或重新启动轮询后，丢弃之前的在途响�
 let studioActive = true;
 
 const isUnlocked = computed(() => Boolean(systemState.settingsToken && meta.value));
+const isDesktop = computed(() => scene.value === "desktop");
+const activePresetLabel = computed(() => draft.value.presetLabels[`${provider.value}:${mediaType.value}`] || "");
+const referenceSamples = computed(() => (meta.value?.samples ?? [])
+  .filter((sample) => isDesktop.value || sample.id !== "sample:bird"));
 
-const activePrimary = computed(() => (mediaType.value === "image" ? imagePrimary : videoPrimary));
-const activeSecondary = computed(() => (mediaType.value === "image" ? imageSecondary : videoSecondary));
+const activePrimary = computed(() => (mediaType.value === "image" ? imagePrimary.value : videoPrimary.value));
+const activeSecondary = computed(() => (mediaType.value === "image" ? imageSecondary.value : videoSecondary.value));
 
 const activePrompt = computed({
   get(): string {
     if (provider.value === "comfyui") {
-      return mediaType.value === "image" ? comfyImage.prompt : comfyVideo.prompt;
+      return mediaType.value === "image" ? comfyImage.value.prompt : comfyVideo.value.prompt;
     }
-    return mediaType.value === "image" ? klingImage.prompt : klingVideo.prompt;
+    return mediaType.value === "image" ? klingImage.value.prompt : klingVideo.value.prompt;
   },
   set(val: string) {
     if (provider.value === "comfyui") {
-      if (mediaType.value === "image") comfyImage.prompt = val;
-      else comfyVideo.prompt = val;
+      if (mediaType.value === "image") comfyImage.value.prompt = val;
+      else comfyVideo.value.prompt = val;
     } else if (mediaType.value === "image") {
-      klingImage.prompt = val;
+      klingImage.value.prompt = val;
     } else {
-      klingVideo.prompt = val;
+      klingVideo.value.prompt = val;
     }
   },
 });
 
 const promptGuide = computed(() => {
   if (provider.value !== "kling") return "";
-  if (mediaType.value === "image") return klingImage.model_name === "kling-4.0" ? "" : " / 上限 2500";
-  return klingVideo.model === "kling-4.0" ? "" : " / 建议 ≤ 2500";
+  if (mediaType.value === "image") return klingImage.value.model_name === "kling-4.0" ? "" : " / 上限 2500";
+  return klingVideo.value.model === "kling-4.0" ? "" : " / 建议 ≤ 2500";
 });
 
 const showSecondaryPicker = computed(() => {
   if (mediaType.value === "image") return true;
-  if (provider.value === "comfyui") return !comfyVideo.use_same_last_frame;
-  return klingVideo.last_frame_mode === "custom";
+  if (provider.value === "comfyui") return !comfyVideo.value.use_same_last_frame;
+  return klingVideo.value.last_frame_mode === "custom";
 });
 
 const computedAlignedFrames = computed(() => {
-  const target = Math.max(5, Math.round(comfyVideo.duration_seconds * comfyVideo.fps));
+  const target = Math.max(5, Math.round(comfyVideo.value.duration_seconds * comfyVideo.value.fps));
   return target + ((5 - (target % 17)) % 17);
 });
 
@@ -243,12 +289,12 @@ const klingOptions = computed(() => {
     return current && !base.includes(current) ? [...base, current] : base;
   };
   return {
-    imageModels: uniq(s?.image_models, ["kling-v3-omni", "kling-image-o1", "kling-4.0"], klingImage.model_name),
-    imageResolutions: uniq(s?.image_resolutions, ["1k", "2k", "4k", "8k"], klingImage.resolution),
-    aspectRatios: uniq(s?.aspect_ratios, ["16:9", "1:1", "9:16", "4:3", "3:4", "3:2", "2:3", "21:9", "auto"], klingImage.aspect_ratio),
-    resultTypes: uniq(s?.result_types, ["single", "series"], klingImage.result_type),
-    videoModels: uniq(s?.video_models, ["kling-3.0", "kling-4.0"], klingVideo.model),
-    videoResolutions: uniq(s?.video_resolutions, ["720p", "1080p"], klingVideo.resolution),
+    imageModels: uniq(s?.image_models, ["kling-v3-omni", "kling-image-o1", "kling-4.0"], klingImage.value.model_name),
+    imageResolutions: uniq(s?.image_resolutions, ["1k", "2k", "4k", "8k"], klingImage.value.resolution),
+    aspectRatios: uniq(s?.aspect_ratios, ["16:9", "1:1", "9:16", "4:3", "3:4", "3:2", "2:3", "21:9", "auto"], klingImage.value.aspect_ratio),
+    resultTypes: uniq(s?.result_types, ["single", "series"], klingImage.value.result_type),
+    videoModels: uniq(s?.video_models, ["kling-3.0", "kling-4.0"], klingVideo.value.model),
+    videoResolutions: uniq(s?.video_resolutions, ["720p", "1080p"], klingVideo.value.resolution),
   };
 });
 
@@ -272,6 +318,7 @@ const petImageSources = computed(() => {
 
 const filteredRuns = computed(() =>
   runs.value.filter((run) => {
+    if ((run.scene ?? "wallpaper") !== scene.value) return false;
     if (filterProvider.value !== "all" && run.provider !== filterProvider.value) return false;
     if (filterMedia.value !== "all" && run.media_type !== filterMedia.value) return false;
     return true;
@@ -279,8 +326,18 @@ const filteredRuns = computed(() =>
 );
 
 const selectedRun = computed(
-  () => runs.value.find((item) => item.id === selectedRunId.value) ?? filteredRuns.value[0] ?? null,
+  () => runs.value.find((item) => (item.scene ?? "wallpaper") === scene.value && item.id === selectedRunId.value)
+    ?? filteredRuns.value[0] ?? null,
 );
+
+function switchScene(next: DebugScene) {
+  if (next === scene.value) return;
+  presetSyncSeq += 1;
+  applyingPreset.value = false;
+  scene.value = next;
+  submitError.value = "";
+  payloadExpanded.value = false;
+}
 
 function trackObjectUrl(url: string): string {
   objectUrls.add(url);
@@ -371,26 +428,34 @@ function handleAuthExpired(err: unknown): boolean {
 }
 
 function applyDefaultsFromMeta(data: DebugMeta) {
-  Object.assign(comfyImage, data.comfyui.image_defaults);
-  Object.assign(comfyVideo, data.comfyui.video_defaults);
-  Object.assign(klingImage, data.kling.image_defaults);
-  Object.assign(klingVideo, data.kling.video_defaults);
-  delete appliedKlingPresets.image;
-  appliedKlingPresets.video = {
+  const wall = sceneDrafts.wallpaper;
+  const desktop = sceneDrafts.desktop;
+  Object.assign(wall.comfyImage, data.comfyui.image_defaults);
+  Object.assign(wall.comfyVideo, data.comfyui.video_defaults);
+  Object.assign(wall.klingImage, data.kling.image_defaults);
+  Object.assign(wall.klingVideo, data.kling.video_defaults);
+  Object.assign(desktop.comfyImage, data.comfyui.image_defaults, { prompt: "" });
+  Object.assign(desktop.comfyVideo, data.comfyui.video_defaults, { prompt: "" });
+  Object.assign(desktop.klingImage, data.kling.image_defaults, { prompt: "" });
+  Object.assign(desktop.klingVideo, data.kling.video_defaults, { prompt: "" });
+  for (const media of ["image", "video"] as const) delete desktop.appliedKlingPresets[media];
+  desktop.presetLabels = {};
+  delete wall.appliedKlingPresets.image;
+  wall.appliedKlingPresets.video = {
     provider: "kling", media_type: "video", preset: "idle-video", species: "cat",
     background: "blue", accessory: "none", include_decoration_constraint: false,
-    prompt: klingVideo.prompt, source_prompt: data.prompts.cat.idle,
-    model_name: klingVideo.model, last_frame_mode: klingVideo.last_frame_mode,
+    prompt: wall.klingVideo.prompt, source_prompt: data.prompts.cat.idle,
+    model_name: wall.klingVideo.model, last_frame_mode: wall.klingVideo.last_frame_mode,
   };
 
-  if (!imagePrimary.source && !imagePrimary.file && data.samples.length > 0) {
+  if (!wall.imagePrimary.source && !wall.imagePrimary.file && data.samples.length > 0) {
     const first = data.samples[0];
-    setSelectionSource(imagePrimary, first.id, first.url, first.label);
+    setSelectionSource(wall.imagePrimary, first.id, first.url, first.label);
   }
-  if (!videoPrimary.source && !videoPrimary.file) {
+  if (!wall.videoPrimary.source && !wall.videoPrimary.file) {
     const defaultIdle = data.samples.find((s) => s.id === "sample:default-idle") ?? data.samples[0];
     if (defaultIdle) {
-      setSelectionSource(videoPrimary, defaultIdle.id, defaultIdle.url, defaultIdle.label);
+      setSelectionSource(wall.videoPrimary, defaultIdle.id, defaultIdle.url, defaultIdle.label);
     }
   }
 }
@@ -435,7 +500,7 @@ async function unlock() {
 
 async function probeComfy(silent = false) {
   if (!systemState.settingsToken || probingComfy.value) return;
-  const endpoint = mediaType.value === "image" ? comfyImage.base_url : comfyVideo.base_url;
+  const endpoint = mediaType.value === "image" ? comfyImage.value.base_url : comfyVideo.value.base_url;
   probingComfy.value = true;
   try {
     comfyInfo.value = await inspectDebugComfyUI(systemState.settingsToken, endpoint);
@@ -457,30 +522,33 @@ async function probeComfy(silent = false) {
 
 function setPromptForTarget(targetProvider: DebugProvider, targetMedia: DebugMediaType, prompt: string) {
   if (targetProvider === "comfyui") {
-    if (targetMedia === "image") comfyImage.prompt = prompt;
-    else comfyVideo.prompt = prompt;
+    if (targetMedia === "image") comfyImage.value.prompt = prompt;
+    else comfyVideo.value.prompt = prompt;
   } else if (targetMedia === "image") {
-    klingImage.prompt = prompt;
+    klingImage.value.prompt = prompt;
   } else {
-    klingVideo.prompt = prompt;
+    klingVideo.value.prompt = prompt;
   }
 }
 
-async function applyPreset() {
+async function applyPreset(silent = false) {
   if (!systemState.settingsToken || applyingPreset.value) return;
   applyingPreset.value = true;
   const seq = ++presetSyncSeq;
+  const selectedPreset: DebugPreset = isDesktop.value
+    ? mediaType.value === "image" ? "desktop-idle" : desktopVideoPreset.value
+    : mediaType.value === "image" ? imagePresetKind.value : videoPresetKind.value;
   const baseRequest = {
     provider: provider.value,
     media_type: mediaType.value,
-    preset: (mediaType.value === "image" ? imagePresetKind.value : videoPresetKind.value) as DebugPreset,
+    preset: selectedPreset,
     species: presetSpecies.value,
     background: presetBackground.value,
     accessory: presetAccessory.value,
     include_decoration_constraint: includeDecorationConstraint.value,
   };
-  const modelName = baseRequest.media_type === "image" ? klingImage.model_name : klingVideo.model;
-  const tailMode = baseRequest.media_type === "video" ? klingVideo.last_frame_mode : undefined;
+  const modelName = baseRequest.media_type === "image" ? klingImage.value.model_name : klingVideo.value.model;
+  const tailMode = baseRequest.media_type === "video" ? klingVideo.value.last_frame_mode : undefined;
   try {
     const res = await fetchDebugPresetPrompt(systemState.settingsToken, {
       ...baseRequest,
@@ -489,9 +557,9 @@ async function applyPreset() {
     });
     if (seq !== presetSyncSeq) return;
     setPromptForTarget(baseRequest.provider, baseRequest.media_type, res.prompt);
-    activePresetLabel.value = res.preset_label;
+    draft.value.presetLabels[`${baseRequest.provider}:${baseRequest.media_type}`] = res.preset_label;
     if (baseRequest.provider === "kling") {
-      appliedKlingPresets[baseRequest.media_type] = {
+      appliedKlingPresets.value[baseRequest.media_type] = {
         ...baseRequest, provider: "kling", prompt: res.prompt, source_prompt: res.source_prompt,
         model_name: modelName, last_frame_mode: tailMode,
       };
@@ -499,48 +567,73 @@ async function applyPreset() {
 
     const rec = res.recommended_params || {};
     if (baseRequest.provider === "comfyui" && baseRequest.media_type === "image") {
-      if (typeof rec.width === "number") comfyImage.width = rec.width;
-      if (typeof rec.height === "number") comfyImage.height = rec.height;
+      if (typeof rec.width === "number") comfyImage.value.width = rec.width;
+      if (typeof rec.height === "number") comfyImage.value.height = rec.height;
     } else if (baseRequest.provider === "comfyui" && baseRequest.media_type === "video") {
-      if (typeof rec.output_width === "number") comfyVideo.output_width = rec.output_width;
-      if (typeof rec.output_height === "number") comfyVideo.output_height = rec.output_height;
+      if (typeof rec.sample_width === "number") comfyVideo.value.sample_width = rec.sample_width;
+      if (typeof rec.sample_height === "number") comfyVideo.value.sample_height = rec.sample_height;
+      if (typeof rec.output_width === "number") comfyVideo.value.output_width = rec.output_width;
+      if (typeof rec.output_height === "number") comfyVideo.value.output_height = rec.output_height;
     } else if (baseRequest.provider === "kling" && baseRequest.media_type === "image") {
-      if (typeof rec.aspect_ratio === "string") klingImage.aspect_ratio = rec.aspect_ratio;
+      if (typeof rec.aspect_ratio === "string") klingImage.value.aspect_ratio = rec.aspect_ratio;
     }
 
     if (baseRequest.media_type === "image") {
+      if (isDesktop.value && !imagePrimary.value.file &&
+        (!imagePrimary.value.source || imagePrimary.value.source.startsWith("sample:"))) {
+        const sample = meta.value?.samples.find((item) => item.id === `sample:${baseRequest.species}`);
+        if (sample) setSelectionSource(imagePrimary.value, sample.id, sample.url, sample.label);
+        else clearSelection(imagePrimary.value);
+      }
       if (res.secondary_source && meta.value) {
         const acc = meta.value.accessories.find((a) => a.source === res.secondary_source);
         setSelectionSource(
-          imageSecondary,
+          imageSecondary.value,
           res.secondary_source,
           acc?.thumbnail_url || "",
           acc ? `配饰：${acc.label}` : res.secondary_source,
         );
       } else {
-        clearSelection(imageSecondary);
+        clearSelection(imageSecondary.value);
       }
     }
-    showToast(`已套用预设：${res.preset_label}`, "success", 2200);
+    if (!silent) showToast(`已套用预设：${res.preset_label}`, "success", 2200);
   } catch (err) {
-    if (!handleAuthExpired(err)) {
+    if (seq === presetSyncSeq && !handleAuthExpired(err)) {
       showToast(err instanceof Error ? err.message : "套用预设失败", "error");
     }
   } finally {
-    applyingPreset.value = false;
-    void syncKlingPresetPromptOnModelChange();
+    if (seq === presetSyncSeq) {
+      applyingPreset.value = false;
+      if (provider.value !== baseRequest.provider || mediaType.value !== baseRequest.media_type) fillDesktopDefault();
+      void syncKlingPresetPromptOnModelChange();
+    }
   }
+}
+
+function fillDesktopDefault() {
+  if (isDesktop.value && isUnlocked.value && !activePrompt.value.trim()) void applyPreset(true);
+}
+
+function selectDesktopVideoPreset(preset: DesktopVideoPreset) {
+  desktopVideoPresets[provider.value] = preset;
+  void applyPreset(true);
+}
+
+function selectPresetSpecies(species: DesktopPetSpecies) {
+  presetSpecies.value = species;
+  if (isDesktop.value) void applyPreset(true);
 }
 
 function randomizeSeed() {
   const nextSeed = Math.floor(Math.random() * 2147483647);
-  if (mediaType.value === "image") comfyImage.seed = nextSeed;
-  else comfyVideo.seed = nextSeed;
+  if (mediaType.value === "image") comfyImage.value.seed = nextSeed;
+  else comfyVideo.value.seed = nextSeed;
 }
 
 function setComfyBaseUrl(url: string) {
-  comfyImage.base_url = url;
-  comfyVideo.base_url = url;
+  comfyImage.value.base_url = url;
+  comfyVideo.value.base_url = url;
 }
 
 function handleFileInput(slot: "primary" | "secondary", event: Event) {
@@ -590,7 +683,7 @@ function parseOptionalJson(text: string, fieldName: string): Record<string, unkn
 }
 
 async function handleSubmit() {
-  if (!systemState.settingsToken || submitting.value) return;
+  if (!systemState.settingsToken || submitting.value || applyingPreset.value) return;
   submitError.value = "";
 
   const primary = activePrimary.value;
@@ -604,29 +697,29 @@ async function handleSubmit() {
   try {
     if (provider.value === "comfyui" && mediaType.value === "image") {
       paramsPayload = {
-        ...comfyImage,
-        custom_workflow: parseOptionalJson(comfyImageCustomJson.value, "自定义 Workflow JSON"),
+        ...comfyImage.value,
+        custom_workflow: parseOptionalJson(advancedJson.value.comfyImage, "自定义 Workflow JSON"),
       };
     } else if (provider.value === "comfyui" && mediaType.value === "video") {
       paramsPayload = {
-        ...comfyVideo,
-        model_frames: comfyVideo.model_frames ? Number(comfyVideo.model_frames) : null,
-        custom_workflow: parseOptionalJson(comfyVideoCustomJson.value, "自定义 Workflow JSON"),
+        ...comfyVideo.value,
+        model_frames: comfyVideo.value.model_frames ? Number(comfyVideo.value.model_frames) : null,
+        custom_workflow: parseOptionalJson(advancedJson.value.comfyVideo, "自定义 Workflow JSON"),
       };
     } else if (provider.value === "kling" && mediaType.value === "image") {
       paramsPayload = {
-        ...klingImage,
-        extra_payload: parseOptionalJson(klingImageExtraJson.value, "附加请求参数 JSON"),
+        ...klingImage.value,
+        extra_payload: parseOptionalJson(advancedJson.value.klingImage, "附加请求参数 JSON"),
       };
     } else {
-      const preset = appliedKlingPresets.video;
-      const source = klingVideo.auto_format_prompt && preset?.prompt === klingVideo.prompt
+      const preset = appliedKlingPresets.value.video;
+      const source = klingVideo.value.auto_format_prompt && preset?.prompt === klingVideo.value.prompt
         ? preset.source_prompt
         : undefined;
       paramsPayload = {
-        ...klingVideo,
-        prompt: source ?? klingVideo.prompt,
-        extra_settings: parseOptionalJson(klingVideoExtraJson.value, "附加视频设置 JSON"),
+        ...klingVideo.value,
+        prompt: source ?? klingVideo.value.prompt,
+        extra_settings: parseOptionalJson(advancedJson.value.klingVideo, "附加视频设置 JSON"),
       };
     }
   } catch (err) {
@@ -642,8 +735,8 @@ async function handleSubmit() {
 
   const sendSecondary = showSecondaryPicker.value && Boolean(secondary.file || secondary.source);
   if (
-    ((provider.value === "comfyui" && mediaType.value === "video" && !comfyVideo.use_same_last_frame) ||
-      (provider.value === "kling" && mediaType.value === "video" && klingVideo.last_frame_mode === "custom")) &&
+    ((provider.value === "comfyui" && mediaType.value === "video" && !comfyVideo.value.use_same_last_frame) ||
+      (provider.value === "kling" && mediaType.value === "video" && klingVideo.value.last_frame_mode === "custom")) &&
     !sendSecondary
   ) {
     submitError.value = "已启用自定义尾帧，请上传或选择尾帧参考图";
@@ -654,10 +747,11 @@ async function handleSubmit() {
   try {
     const label =
       activePresetLabel.value ||
-      `${provider.value === "comfyui" ? "ComfyUI" : "可灵"} · ${mediaType.value === "image" ? "图片" : "视频"}`;
+      `${isDesktop.value ? "桌宠 · " : ""}${provider.value === "comfyui" ? "ComfyUI" : "可灵"} · ${mediaType.value === "image" ? "图片" : "视频"}`;
     const created = await submitDebugRun(systemState.settingsToken, {
       provider: provider.value,
       mediaType: mediaType.value,
+      scene: scene.value,
       params: paramsPayload,
       presetLabel: label,
       primaryFile: primary.file,
@@ -722,11 +816,11 @@ function useOutputAsImage(
   const target =
     targetMedia === "image"
       ? slot === "primary"
-        ? imagePrimary
-        : imageSecondary
+        ? imagePrimary.value
+        : imageSecondary.value
       : slot === "primary"
-        ? videoPrimary
-        : videoSecondary;
+        ? videoPrimary.value
+        : videoSecondary.value;
   setSelectionSource(
     target,
     output.source_ref,
@@ -734,8 +828,8 @@ function useOutputAsImage(
     `调试产出 #${run.id.slice(0, 6)} (${output.width}×${output.height})`,
   );
   if (targetMedia === "video" && slot === "secondary") {
-    if (provider.value === "comfyui") comfyVideo.use_same_last_frame = false;
-    else klingVideo.last_frame_mode = "custom";
+    if (provider.value === "comfyui") comfyVideo.value.use_same_last_frame = false;
+    else klingVideo.value.last_frame_mode = "custom";
   }
   const slotName =
     targetMedia === "image"
@@ -749,35 +843,37 @@ function useOutputAsImage(
 }
 
 function restoreRunToForm(run: DebugRun) {
+  switchScene(run.scene ?? "wallpaper");
+  presetSyncSeq += 1;
+  applyingPreset.value = false;
   provider.value = run.provider;
   mediaType.value = run.media_type;
-  activePresetLabel.value = run.preset_label || "";
+  draft.value.presetLabels[`${run.provider}:${run.media_type}`] = run.preset_label || "";
   const p = run.params || {};
   if (run.provider === "kling") {
-    delete appliedKlingPresets[run.media_type];
-    presetSyncSeq += 1;
+    delete appliedKlingPresets.value[run.media_type];
   }
 
   if (run.provider === "comfyui" && run.media_type === "image") {
     const { custom_workflow, ...rest } = p as Record<string, unknown>;
-    Object.assign(comfyImage, rest);
-    comfyImageCustomJson.value = custom_workflow ? JSON.stringify(custom_workflow, null, 2) : "";
+    Object.assign(comfyImage.value, rest);
+    advancedJson.value.comfyImage = custom_workflow ? JSON.stringify(custom_workflow, null, 2) : "";
   } else if (run.provider === "comfyui" && run.media_type === "video") {
     const { custom_workflow, ...rest } = p as Record<string, unknown>;
-    Object.assign(comfyVideo, rest);
-    comfyVideoCustomJson.value = custom_workflow ? JSON.stringify(custom_workflow, null, 2) : "";
+    Object.assign(comfyVideo.value, rest);
+    advancedJson.value.comfyVideo = custom_workflow ? JSON.stringify(custom_workflow, null, 2) : "";
   } else if (run.provider === "kling" && run.media_type === "image") {
     const { extra_payload, ...rest } = p as Record<string, unknown>;
-    Object.assign(klingImage, rest);
-    klingImageExtraJson.value = extra_payload ? JSON.stringify(extra_payload, null, 2) : "";
+    Object.assign(klingImage.value, rest);
+    advancedJson.value.klingImage = extra_payload ? JSON.stringify(extra_payload, null, 2) : "";
   } else {
     const { extra_settings, ...rest } = p as Record<string, unknown>;
-    Object.assign(klingVideo, rest);
-    klingVideoExtraJson.value = extra_settings ? JSON.stringify(extra_settings, null, 2) : "";
+    Object.assign(klingVideo.value, rest);
+    advancedJson.value.klingVideo = extra_settings ? JSON.stringify(extra_settings, null, 2) : "";
   }
 
-  const targetPrimary = run.media_type === "image" ? imagePrimary : videoPrimary;
-  const targetSecondary = run.media_type === "image" ? imageSecondary : videoSecondary;
+  const targetPrimary = run.media_type === "image" ? imagePrimary.value : videoPrimary.value;
+  const targetSecondary = run.media_type === "image" ? imageSecondary.value : videoSecondary.value;
   if (run.inputs.primary) {
     setSelectionSource(
       targetPrimary,
@@ -862,12 +958,12 @@ function stopPolling() {
 async function syncKlingPresetPromptOnModelChange() {
   if (!systemState.settingsToken || applyingPreset.value || provider.value !== "kling") return;
   const targetMedia = mediaType.value;
-  const last = appliedKlingPresets[targetMedia];
+  const last = appliedKlingPresets.value[targetMedia];
   if (!last) return;
   if (activePrompt.value !== last.prompt) return;
 
-  const modelName = targetMedia === "image" ? klingImage.model_name : klingVideo.model;
-  const tailMode = targetMedia === "video" ? klingVideo.last_frame_mode : undefined;
+  const modelName = targetMedia === "image" ? klingImage.value.model_name : klingVideo.value.model;
+  const tailMode = targetMedia === "video" ? klingVideo.value.last_frame_mode : undefined;
   if (last.model_name === modelName && last.last_frame_mode === tailMode) return;
   const seq = ++presetSyncSeq;
   const targetPromptBefore = last.prompt;
@@ -879,11 +975,11 @@ async function syncKlingPresetPromptOnModelChange() {
       source_prompt: last.source_prompt, model_name: modelName, last_frame_mode: tailMode,
     });
     if (seq !== presetSyncSeq || provider.value !== "kling" || mediaType.value !== targetMedia) return;
-    if (targetMedia === "image" ? klingImage.model_name !== modelName
-      : klingVideo.model !== modelName || klingVideo.last_frame_mode !== tailMode) return;
+    if (targetMedia === "image" ? klingImage.value.model_name !== modelName
+      : klingVideo.value.model !== modelName || klingVideo.value.last_frame_mode !== tailMode) return;
     if (activePrompt.value !== targetPromptBefore) return;
     setPromptForTarget("kling", targetMedia, res.prompt);
-    appliedKlingPresets[targetMedia] = {
+    appliedKlingPresets.value[targetMedia] = {
       ...last, prompt: res.prompt, source_prompt: res.source_prompt ?? last.source_prompt,
       model_name: modelName, last_frame_mode: tailMode,
     };
@@ -893,17 +989,20 @@ async function syncKlingPresetPromptOnModelChange() {
 }
 
 watch(
-  () => [provider.value, mediaType.value, klingImage.model_name, klingVideo.model, klingVideo.last_frame_mode],
+  () => [provider.value, mediaType.value, klingImage.value.model_name, klingVideo.value.model, klingVideo.value.last_frame_mode],
   () => {
     void syncKlingPresetPromptOnModelChange();
   },
 );
 
+watch([scene, provider, mediaType, isUnlocked], fillDesktopDefault);
+
 watch(
-  () => [comfyImage.base_url, comfyVideo.base_url],
-  ([imgUrl, vidUrl], [oldImg, oldVid]) => {
-    if (imgUrl !== oldImg && imgUrl !== comfyVideo.base_url) comfyVideo.base_url = imgUrl;
-    else if (vidUrl !== oldVid && vidUrl !== comfyImage.base_url) comfyImage.base_url = vidUrl;
+  () => [scene.value, comfyImage.value.base_url, comfyVideo.value.base_url] as const,
+  ([currentScene, imgUrl, vidUrl], [oldScene, oldImg, oldVid]) => {
+    if (currentScene !== oldScene) return;
+    if (imgUrl !== oldImg && imgUrl !== comfyVideo.value.base_url) comfyVideo.value.base_url = imgUrl;
+    else if (vidUrl !== oldVid && vidUrl !== comfyImage.value.base_url) comfyImage.value.base_url = vidUrl;
   },
 );
 
@@ -970,11 +1069,29 @@ onBeforeUnmount(() => {
           </button>
           <div>
             <h1 id="debug-title">生成调试台</h1>
-            <p class="sub-desc">独立调试 ComfyUI 与可灵（Kling）的所有图片与视频分支，不影响正式宠物档案</p>
           </div>
         </div>
 
         <div class="topbar-switchers">
+          <div class="segment-group" role="group" aria-label="生成场景">
+            <button
+              type="button"
+              :aria-pressed="scene === 'wallpaper'"
+              data-testid="debug-scene-wallpaper"
+              @click="switchScene('wallpaper')"
+            >
+              壁纸
+            </button>
+            <button
+              type="button"
+              :aria-pressed="scene === 'desktop'"
+              data-testid="debug-scene-desktop"
+              @click="switchScene('desktop')"
+            >
+              桌宠
+            </button>
+          </div>
+
           <div class="segment-group" role="group" aria-label="生成分支">
             <button
               type="button"
@@ -1021,8 +1138,8 @@ onBeforeUnmount(() => {
           <!-- 1. 场景预设快速填充 -->
           <section class="card-section">
             <div class="section-head">
-              <h2>快速套用线上模板</h2>
-              <span class="badge-hint">与正式壁纸流程一致，套用后可任意修改</span>
+              <h2>{{ isDesktop ? "桌宠预设" : "快速套用线上模板" }}</h2>
+              <span v-if="!isDesktop" class="badge-hint">与正式壁纸流程一致，套用后可任意修改</span>
             </div>
 
             <div class="preset-row">
@@ -1030,20 +1147,49 @@ onBeforeUnmount(() => {
                 <button
                   type="button"
                   :aria-pressed="presetSpecies === 'cat'"
-                  @click="presetSpecies = 'cat'"
+                  :disabled="isDesktop && applyingPreset"
+                  @click="selectPresetSpecies('cat')"
                 >
                   猫咪
                 </button>
                 <button
                   type="button"
                   :aria-pressed="presetSpecies === 'dog'"
-                  @click="presetSpecies = 'dog'"
+                  :disabled="isDesktop && applyingPreset"
+                  @click="selectPresetSpecies('dog')"
                 >
                   狗狗
                 </button>
+                <button
+                  v-if="isDesktop"
+                  type="button"
+                  :aria-pressed="presetSpecies === 'bird'"
+                  :disabled="applyingPreset"
+                  @click="selectPresetSpecies('bird')"
+                >
+                  鸟
+                </button>
               </div>
 
-              <template v-if="mediaType === 'image'">
+              <div v-if="isDesktop && mediaType === 'image'" class="mini-segment" role="group" aria-label="图片类型">
+                <button type="button" aria-pressed="true" data-testid="preset-desktop-idle" :disabled="applyingPreset" @click="applyPreset()">
+                  待机图 (1:1)
+                </button>
+              </div>
+              <div v-else-if="isDesktop" class="mini-segment" role="group" aria-label="视频动作槽位">
+                <button
+                  v-for="slot in desktopVideoSlots"
+                  :key="slot.id"
+                  type="button"
+                  :aria-pressed="desktopVideoPreset === slot.id"
+                  :data-testid="`preset-${slot.id}`"
+                  :disabled="applyingPreset"
+                  @click="selectDesktopVideoPreset(slot.id)"
+                >
+                  {{ slot.label }}
+                </button>
+              </div>
+              <template v-else-if="mediaType === 'image'">
                 <div class="mini-segment" role="group" aria-label="图片类型">
                   <button
                     type="button"
@@ -1067,12 +1213,7 @@ onBeforeUnmount(() => {
               <template v-else>
                 <div class="mini-segment" role="group" aria-label="视频动作槽位">
                   <button
-                    v-for="slot in [
-                      { id: 'idle-video', label: '待机' },
-                      { id: 'left', label: '左侧' },
-                      { id: 'center', label: '中央' },
-                      { id: 'right', label: '右侧' },
-                    ] as const"
+                    v-for="slot in wallpaperVideoSlots"
                     :key="slot.id"
                     type="button"
                     :aria-pressed="videoPresetKind === slot.id"
@@ -1089,13 +1230,13 @@ onBeforeUnmount(() => {
                 type="button"
                 :disabled="applyingPreset"
                 data-testid="apply-preset-btn"
-                @click="applyPreset"
+                @click="applyPreset()"
               >
                 {{ applyingPreset ? "加载中…" : "套用预设" }}
               </button>
             </div>
 
-            <div v-if="mediaType === 'image' && imagePresetKind === 'idle' && meta" class="preset-subrow">
+            <div v-if="!isDesktop && mediaType === 'image' && imagePresetKind === 'idle' && meta" class="preset-subrow">
               <label class="inline-field">
                 <span>背景色</span>
                 <select v-model="presetBackground" class="input-field compact-input">
@@ -1114,7 +1255,7 @@ onBeforeUnmount(() => {
               </label>
             </div>
 
-            <label v-if="mediaType === 'video'" class="check-row">
+            <label v-if="!isDesktop && mediaType === 'video'" class="check-row">
               <input v-model="includeDecorationConstraint" type="checkbox" />
               <span>套用时附加装扮外观与前景遮挡一致性约束（styled_video_prompt）</span>
             </label>
@@ -1181,7 +1322,7 @@ onBeforeUnmount(() => {
                 >
                   <option value="">快捷选择样例 / 已有宠物…</option>
                   <optgroup v-if="meta" label="内置样例">
-                    <option v-for="s in meta.samples" :key="s.id" :value="s.id">{{ s.label }}</option>
+                    <option v-for="s in referenceSamples" :key="s.id" :value="s.id">{{ s.label }}</option>
                   </optgroup>
                   <optgroup v-if="petImageSources.length" label="当前会话宠物">
                     <option v-for="p in petImageSources" :key="p.id" :value="p.id">{{ p.label }}</option>
@@ -1671,14 +1812,14 @@ onBeforeUnmount(() => {
                   </p>
                   <textarea
                     v-if="mediaType === 'image'"
-                    v-model="comfyImageCustomJson"
+                    v-model="advancedJson.comfyImage"
                     class="input-field mono-input"
                     rows="6"
                     placeholder='留空则按上方表单组装标准工作流，例如 {"reference": {"class_type": "LoadImage", ...}}'
                   />
                   <textarea
                     v-else
-                    v-model="comfyVideoCustomJson"
+                    v-model="advancedJson.comfyVideo"
                     class="input-field mono-input"
                     rows="6"
                     placeholder="留空则按上方表单组装标准视频工作流"
@@ -1696,14 +1837,14 @@ onBeforeUnmount(() => {
                   </p>
                   <textarea
                     v-if="mediaType === 'image'"
-                    v-model="klingImageExtraJson"
+                    v-model="advancedJson.klingImage"
                     class="input-field mono-input"
                     rows="4"
                     placeholder='例如 {"negative_prompt": "..."}'
                   />
                   <textarea
                     v-else
-                    v-model="klingVideoExtraJson"
+                    v-model="advancedJson.klingVideo"
                     class="input-field mono-input"
                     rows="4"
                     placeholder='例如 {"cfg_scale": 0.5}'
@@ -1718,7 +1859,7 @@ onBeforeUnmount(() => {
             <button
               class="btn btn-primary submit-btn"
               type="submit"
-              :disabled="submitting"
+              :disabled="submitting || applyingPreset"
               data-testid="debug-submit-btn"
             >
               {{
@@ -2002,12 +2143,6 @@ onBeforeUnmount(() => {
 .topbar-title-group h1 {
   margin: 0;
   font-size: clamp(20px, 2vw, 28px);
-}
-
-.sub-desc {
-  margin: 3px 0 0;
-  font-size: 12.5px;
-  color: var(--text-secondary);
 }
 
 .lock-form {

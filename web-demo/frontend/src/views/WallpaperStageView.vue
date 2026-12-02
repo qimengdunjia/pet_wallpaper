@@ -4,6 +4,7 @@ import wallpaperDog from "@/assets/mastergo/wallpaper-dog.png";
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { hotzoneLabel, resolveHotzone } from "@/lib/hotzone";
 import { getPlayableVideoUrl, preloadVideoBlob } from "@/lib/preload";
+import { desktopPetState } from "@/stores/desktopPetStore";
 import { findPetById } from "@/stores/petStore";
 import {
   completeActionPlayback,
@@ -445,6 +446,12 @@ function handleExitWallpaper() {
   resetLocalView();
   setRoute("home");
 }
+
+function openDesktopPets() {
+  completeActionPlayback();
+  desktopPetState.returnRoute = "wallpaper";
+  setRoute("desktop-pets");
+}
 </script>
 
 <template>
@@ -598,6 +605,7 @@ function handleExitWallpaper() {
           退出壁纸
         </button>
       </div>
+      <button v-if="!isImmersive" class="btn mode-glass-btn desktop-pet-entry" @click.stop="openDesktopPets">桌宠</button>
     </div>
 
     <PetSelectorPanel />
@@ -837,6 +845,15 @@ function handleExitWallpaper() {
 
 .mode-glass-btn:hover:not(:disabled) {
   background: rgba(255, 255, 255, 0.95);
+}
+
+.desktop-pet-entry {
+  position: absolute;
+  z-index: 18;
+  top: max(54px, 11%);
+  right: 5.078%;
+  min-height: 38px;
+  padding: 0 19px;
 }
 
 .mode-glass-btn:disabled {

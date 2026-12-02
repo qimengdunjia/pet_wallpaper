@@ -388,6 +388,7 @@ def test_comfyui_probe_and_image_to_video_custom_params_flow(tmp_path: Path):
             data={
                 "provider": "comfyui",
                 "media_type": "image",
+                "scene": "desktop",
                 "preset_label": "自定义生图",
                 "params_json": json.dumps(img_params),
                 "primary_source": "sample:cat",
@@ -397,6 +398,8 @@ def test_comfyui_probe_and_image_to_video_custom_params_flow(tmp_path: Path):
         assert submit_img.status_code == 202
         img_run = _wait_run_done(client, token, submit_img.json()["run"]["id"])
         assert img_run["status"] == "ready"
+        assert img_run["scene"] == "desktop"
+        assert "_debug_scene" not in img_run["params"]
         assert len(img_run["outputs"]) == 1
         assert img_run["outputs"][0]["width"] == 512
 

@@ -22,3 +22,8 @@
 ```
 
 详情与验收要求见 [PRD](../../docs/宠物交互壁纸_PRD.md) 与[网页 Demo 开发文档](../../docs/网页Demo开发文档.md)。
+
+## 桌宠素材
+
+- `desktop-pets/bird.webp` 是鹦鹉预设的透明素材。猫、狗预设复用 `decoration/` 中的透明图。
+- `desktop-pets/nanodet.onnx` 是本机识别模型，来自 [OpenCV Zoo NanoDet](https://github.com/opencv/opencv_zoo/tree/main/models/object_detection_nanodet)，随附 [Apache 2.0 许可证](desktop-pets/LICENSE-NanoDet)。桌宠生成用 OpenCV 提取透明主体，浏览器用同一素材演示四类动作。

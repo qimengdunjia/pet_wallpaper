@@ -12,6 +12,7 @@ import volumeIcon from "@/assets/mastergo/dock-volume.svg";
 import camera360Icon from "@/assets/mastergo/dock-camera-360.svg";
 import climatePanelIcon from "@/assets/mastergo/dock-climate-panel.svg";
 import musicIcon from "@/assets/mastergo/dock-music.svg";
+import { activeDesktopPet, desktopPetState } from "@/stores/desktopPetStore";
 import { petState } from "@/stores/petStore";
 import { interruptPlayback, playerState } from "@/stores/playerStore";
 import { isWallpaperImmersive, setRoute, showToast, systemState } from "@/stores/systemStore";
@@ -29,7 +30,7 @@ const dockApps = [
   { label: "设置", icon: settingsIcon, action: openSettings },
   { label: "全景影像", icon: camera360Icon },
   { label: "导航", icon: navigationIcon },
-  { label: "音乐", icon: musicIcon },
+  { label: "音乐", icon: musicIcon, action: toggleDesktopMusic },
   { label: "应用中心", icon: appsIcon },
 ];
 
@@ -44,6 +45,15 @@ function handleHomeClick() {
 
 function handleDockHint(label: string) {
   showToast(`车机系统控件：${label}（高优先级控件层，不透传壁纸点击）`, "info", 2000);
+}
+
+function toggleDesktopMusic() {
+  if (!activeDesktopPet.value) {
+    handleDockHint("音乐");
+    return;
+  }
+  desktopPetState.musicPlaying = !desktopPetState.musicPlaying;
+  showToast(desktopPetState.musicPlaying ? "桌宠音乐演示已开启" : "桌宠音乐演示已关闭", "info", 1400);
 }
 
 function openSettings() {
@@ -81,6 +91,7 @@ function openSettings() {
         :class="{ 'music-tile': app.label === '音乐' }"
         :title="app.label"
         :aria-label="app.label"
+        :aria-pressed="app.label === '音乐' && activeDesktopPet ? desktopPetState.musicPlaying : undefined"
         @click="app.action ? app.action() : handleDockHint(app.label)"
       >
         <img :src="app.icon" alt="" />

@@ -67,7 +67,30 @@ logger = logging.getLogger(__name__)
 
 DebugProvider = Literal["comfyui", "kling"]
 DebugMediaType = Literal["image", "video"]
-DebugPreset = Literal["portrait", "idle", "idle-video", "left", "center", "right"]
+DebugScene = Literal["wallpaper", "desktop"]
+DebugPreset = Literal[
+    "portrait", "idle", "idle-video", "left", "center", "right",
+    "desktop-idle", "desktop-music", "desktop-click", "desktop-drag",
+]
+
+DESKTOP_SPECIES_NAMES = {"cat": "猫咪", "dog": "狗狗", "bird": "鸟"}
+DESKTOP_MOVES = {
+    "desktop-music": ("音乐播放", {
+        "cat": "猫咪放松闭眼，头部和肩膀在原位跟随均匀节拍轻轻左右摆动，四爪稳定着地。",
+        "dog": "狗狗放松闭眼，头部和身体跟随均匀节拍轻轻左右摆动，耳朵自然跟摆，四爪稳定着地。",
+        "bird": "鸟轻点头并随均匀节拍左右摆动身体，脚掌保持着地，翅膀贴在身侧。",
+    }),
+    "desktop-click": ("点击宠物", {
+        "cat": "猫咪发现前方目标，上身立起，交替伸出前爪扑抓两次，像逗猫棒玩耍。目标留在画面外。",
+        "dog": "狗狗从待机姿态起身，向镜头迈一小步，耳朵轻动并自然摇尾巴，然后退回原位。",
+        "bird": "鸟向前探头，短促张合鸟喙两次呈鸣叫状，随后收回脖子站稳。",
+    }),
+    "desktop-drag": ("拖动宠物", {
+        "cat": "猫咪从待机姿势被轻轻提起，自然悬空，四条腿依次轻摆，身体轻微摇晃，随后落回原位。",
+        "dog": "狗狗从待机姿势被轻轻提起，自然悬空，四肢和尾巴自然晃动，随后落回原位。",
+        "bird": "鸟从原位起飞，展开双翼连续拍动并短暂悬停，随后落回原位收翼站稳。",
+    }),
+}
 
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
 
@@ -335,12 +358,12 @@ def validate_debug_prompt(
 
 
 class PresetPromptRequest(BaseModel):
-    """请求生成与线上一致的预设提示词及推荐参数。"""
+    """请求指定物种与用途的调试提示词及推荐参数。"""
 
     provider: DebugProvider
     media_type: DebugMediaType
     preset: DebugPreset
-    species: Literal["cat", "dog"] = "cat"
+    species: Literal["cat", "dog", "bird"] = "cat"
     background: Literal["cream", "pink", "blue", "lavender"] = "blue"
     accessory: Literal["none", "bow-tie", "bandana", "glasses", "santa-hat"] = "none"
     include_decoration_constraint: bool = True
@@ -348,12 +371,69 @@ class PresetPromptRequest(BaseModel):
     last_frame_mode: Literal["same", "custom", "none"] = "same"
     source_prompt: str | None = Field(default=None, min_length=1, max_length=26_000)
 
+    @model_validator(mode="after")
+    def check_desktop_preset(self) -> "PresetPromptRequest":
+        """校验桌宠预设的媒体类型及壁纸物种，返回当前请求。"""
+        if self.preset.startswith("desktop-"):
+            expected = "image" if self.preset == "desktop-idle" else "video"
+            if self.media_type != expected:
+                raise ValueError("桌宠待机图请选择图片生成，桌宠动作请选择视频生成")
+        elif self.species == "bird":
+            raise ValueError("鸟类预设仅用于桌宠调试")
+        return self
+
+
+def _build_desktop_preset(req: PresetPromptRequest) -> dict[str, Any]:
+    """为桌宠待机图和三种动作生成统一绿幕提示词；按分支推荐方形画面参数。"""
+    name = DESKTOP_SPECIES_NAMES[req.species]
+    background = "背景始终为均匀的纯绿 #00FF00，主体四周保留抠像留白，无渐变、地面投影或绿光溢色。"
+    if req.preset == "desktop-idle":
+        refs = KLING_IMAGE_4_REFS if req.model_name == "kling-4.0" else KLING_IMAGE_REFS
+        reference = refs[0] if req.provider == "kling" else "<Picture 1>"
+        pose = "翅膀收在身侧，双脚自然站稳" if req.species == "bird" else "自然坐稳，身体与四肢完整可见"
+        return {
+            "prompt": (
+                f"以 {reference} 中的{name}为唯一主体，保留其头脸、配色、花纹和材质。"
+                f"方形全身构图，正面平视，宠物居中，{pose}。主体约占画面高度 65%，"
+                f"头顶和脚底保留活动余量。{background}画面中只有宠物，无道具、文字、水印。"
+            ),
+            "recommended_params": {"width": 1024, "height": 1024} if req.provider == "comfyui" else {"aspect_ratio": "1:1"},
+            "secondary_source": None,
+            "preset_label": f"桌宠 · 待机图 · {name}",
+        }
+
+    label, moves = DESKTOP_MOVES[req.preset]
+    source_prompt = req.source_prompt or (
+        f"首帧 <Picture 1> 与尾帧 <Picture 2> 使用同一张待机图。严格沿用{name}的外观、比例、毛色和拍摄视角。"
+        f"{background}固定相机，宠物始终完整入画，无道具、文字、水印或外部手部入镜。\n"
+        f"从待机自然起动：{moves[req.species]}动作结束时回到首帧对应的原位与待机姿态。"
+        "无背景音乐、无对话、无字幕。"
+    )
+    prompt = source_prompt
+    if req.provider == "kling":
+        prompt = normalize_kling_video_prompt(
+            source_prompt, model=req.model_name or "kling-3.0", last_frame_mode=req.last_frame_mode,
+        )
+    return {
+        "prompt": prompt,
+        "source_prompt": source_prompt,
+        "recommended_params": (
+            {"sample_width": 768, "sample_height": 768, "output_width": 1080, "output_height": 1080}
+            if req.provider == "comfyui" else {}
+        ),
+        "secondary_source": None,
+        "preset_label": f"桌宠 · {label} · {name}",
+    }
+
 
 def build_preset_prompt(
     req: PresetPromptRequest,
     current_settings: dict,
 ) -> dict[str, Any]:
-    """根据分支、任务类型与物种装扮参数构造与正式流程一致的提示词和推荐参数。"""
+    """按用途、供应商和物种生成调试提示词与推荐参数。"""
+    if req.preset.startswith("desktop-"):
+        return _build_desktop_preset(req)
+
     species_prompts = current_settings["prompts"][req.species]
     kling_refs = KLING_IMAGE_4_REFS if req.model_name == "kling-4.0" else KLING_IMAGE_REFS
     if req.media_type == "image":
@@ -430,6 +510,8 @@ def build_debug_meta(settings: Settings, current_generation_settings: dict) -> d
         sample_sources.append(
             {"id": "sample:default-idle", "label": "默认狗狗待机图 (16:9)", "url": "/api/assets/default-wallpaper/idle"}
         )
+    if (settings.assets_dir / "desktop-pets" / "bird.webp").is_file():
+        sample_sources.append({"id": "sample:bird", "label": "示例桌宠鸟", "url": "/api/assets/desktop-pets/bird"})
 
     accessories = [
         {
@@ -582,6 +664,8 @@ class DebugRunner:
             path = self.settings.assets_dir / "samples" / "cat" / "sample-upload.jpg"
         elif source == "sample:dog":
             path = self.settings.assets_dir / "samples" / "dog" / "sample-upload.jpg"
+        elif source == "sample:bird":
+            path = self.settings.assets_dir / "desktop-pets" / "bird.webp"
         elif source == "sample:default-idle":
             path = self.settings.assets_dir / "default-wallpaper" / "idle.jpg"
         elif source.startswith("accessory:"):

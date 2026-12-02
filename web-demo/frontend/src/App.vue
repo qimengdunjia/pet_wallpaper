@@ -8,6 +8,7 @@ import {
   fetchPets,
 } from "@/lib/api";
 import { preloadAssetVideosBackground, preloadTransitionVideos } from "@/lib/preload";
+import { activeDesktopPet, desktopPetState, loadDesktopPets } from "@/stores/desktopPetStore";
 import {
   needsDecoration,
   readDecorationBatch,
@@ -22,10 +23,11 @@ import {
   setPets,
   setSavedWallpaper,
 } from "@/stores/petStore";
-import { setDisplayedWallpaper } from "@/stores/playerStore";
+import { playerState, setDisplayedWallpaper } from "@/stores/playerStore";
 import { isWallpaperImmersive, setRoute, systemState } from "@/stores/systemStore";
 import type { RouteView } from "@/types";
 import CarBottomDock from "@/components/CarBottomDock.vue";
+import DesktopPetCompanion from "@/components/DesktopPetCompanion.vue";
 import DemoControlDrawer from "@/components/DemoControlDrawer.vue";
 import SystemAlertOverlay from "@/components/SystemAlertOverlay.vue";
 import SystemTopBar from "@/components/SystemTopBar.vue";
@@ -35,6 +37,7 @@ import OnboardingDecorationView from "@/views/OnboardingDecorationView.vue";
 import OnboardingSpeciesView from "@/views/OnboardingSpeciesView.vue";
 import OnboardingUploadView from "@/views/OnboardingUploadView.vue";
 import DebugStudioView from "@/views/DebugStudioView.vue";
+import DesktopPetView from "@/views/DesktopPetView.vue";
 import WallpaperStageView from "@/views/WallpaperStageView.vue";
 import WelcomeView from "@/views/WelcomeView.vue";
 
@@ -83,6 +86,13 @@ async function bootstrap() {
     if (baseline) {
       setDisplayedWallpaper(baseline.pet_id, baseline.version_id, baseline.assets);
       preloadAssetVideosBackground(baseline.assets);
+    }
+    void loadDesktopPets().catch(() => {});
+
+    if (hashRoute === "desktop-pets") {
+      desktopPetState.returnRoute = baseline ? "wallpaper" : "home";
+      navigate("desktop-pets");
+      return;
     }
 
     if (hashRoute === "onboarding-decoration") {
@@ -151,6 +161,7 @@ function handleHashChange() {
     hash === "onboarding-decoration" ||
     hash === "generating" ||
     hash === "wallpaper" ||
+    hash === "desktop-pets" ||
     hash === "debug"
   ) {
     setRoute(hash, { syncHash: false });
@@ -158,6 +169,10 @@ function handleHashChange() {
 }
 
 const isImmersive = computed(() => isWallpaperImmersive());
+const showDesktopPet = computed(() =>
+  (systemState.route === "home" || systemState.route === "wallpaper") &&
+  !isImmersive.value && !playerState.selectorOpen,
+);
 
 onMounted(() => {
   window.addEventListener("hashchange", handleHashChange);
@@ -204,7 +219,13 @@ onBeforeUnmount(() => {
       <OnboardingDecorationView v-else-if="systemState.route === 'onboarding-decoration'" />
       <LoadingTransitionView v-else-if="systemState.route === 'generating'" />
       <WallpaperStageView v-else-if="systemState.route === 'wallpaper'" />
+      <DesktopPetView v-else-if="systemState.route === 'desktop-pets'" />
       <DebugStudioView v-else-if="systemState.route === 'debug'" />
+      <DesktopPetCompanion
+        v-if="showDesktopPet && activeDesktopPet"
+        :key="activeDesktopPet.image_url"
+        :pet="activeDesktopPet"
+      />
     </template>
 
     <CarBottomDock />

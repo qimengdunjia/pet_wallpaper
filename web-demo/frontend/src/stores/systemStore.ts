@@ -19,6 +19,7 @@ const VALID_ROUTES = new Set<RouteView>([
   "onboarding-decoration",
   "generating",
   "wallpaper",
+  "desktop-pets",
   "debug",
 ]);
 

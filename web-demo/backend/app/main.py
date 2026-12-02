@@ -28,6 +28,7 @@ from .debug_runner import (
     DebugProvider,
     DebugRunConflict,
     DebugRunner,
+    DebugScene,
     KlingImageParams,
     KlingVideoParams,
     PresetPromptRequest,
@@ -38,6 +39,7 @@ from .debug_runner import (
     validate_http_endpoint,
 )
 from .decoration import BACKGROUNDS, THUMBNAILS, Accessory, Background, Decoration, compose_decoration, styled_video_prompt
+from .desktop_pet import DesktopPetPhotoError, DesktopPetRenderer
 from .generation_settings import SettingsAccess, SettingsLogin, default_generation_settings
 from .media import PhotoValidationError, inspect_image, inspect_video, normalize_photo
 from .providers import (
@@ -298,17 +300,20 @@ def serialize_debug_run(run: dict, session_id: str = "default") -> dict:
             cleaned["source_ref"] = f"debug-output:{run_id}:{idx}"
         outputs.append(cleaned)
 
+    params = dict(run["params"])
+    scene = params.pop("_debug_scene", "wallpaper")  # 老任务没有场景字段，按壁纸调试记录读取。
     return {
         "id": run_id,
         "provider": run["provider"],
         "media_type": run["media_type"],
+        "scene": scene,
         "preset_label": run["preset_label"],
         "status": run["status"],
         "stage": run["stage"],
         "progress": run["progress"],
         "endpoint": run["endpoint"],
         "remote_task_id": run["remote_task_id"],
-        "params": run["params"],
+        "params": params,
         "request_payload": run["request_payload"],
         "inputs": inputs,
         "outputs": outputs,
@@ -331,6 +336,7 @@ def create_app(
     runner = debug_runner or DebugRunner(config, db)
     settings_access = SettingsAccess(config.data_dir, config.settings_password)
     default_generation = default_generation_settings(config.provider)
+    desktop_renderer = DesktopPetRenderer(config.assets_dir / "desktop-pets" / "nanodet.onnx")
 
     def require_settings_token(authorization: str = "", query_token: str = "") -> None:
         header_val = authorization or (f"Bearer {query_token}" if query_token else "")
@@ -431,7 +437,7 @@ def create_app(
 
     @app.post("/api/debug/preset-prompt")
     def generate_debug_preset_prompt(body: PresetPromptRequest, authorization: str = Header(default="")):
-        """按场景与物种装扮生成与正式链路一致的默认提示词及推荐参数。"""
+        """按请求中的壁纸或桌宠预设生成提示词与推荐参数。"""
         require_settings_token(authorization)
         return build_preset_prompt(body, default_generation)
 
@@ -467,6 +473,7 @@ def create_app(
         request: Request,
         provider: DebugProvider = Form(...),
         media_type: DebugMediaType = Form(...),
+        scene: DebugScene = Form(default="wallpaper"),
         params_json: str = Form(...),
         preset_label: str = Form(default=""),
         primary_source: str | None = Form(default=None),
@@ -576,6 +583,9 @@ def create_app(
             shutil.rmtree(run_dir, ignore_errors=True)
             raise
 
+        if scene == "desktop":
+            # 场景随历史参数落盘，供应商请求仍由现有参数模型组装。
+            normalized_params["_debug_scene"] = scene
         run = db.create_debug_run(
             run_id=run_id,
             session_id=session_id,
@@ -739,6 +749,7 @@ def create_app(
         await worker.cancel_jobs(deleted["jobs"])
 
         shutil.rmtree(config.data_dir / "uploads" / pet_id, ignore_errors=True)
+        desktop_image_path(session_id, pet_id).unlink(missing_ok=True)
         for job_id in deleted["job_ids"]:
             shutil.rmtree(config.data_dir / "versions" / job_id, ignore_errors=True)
         for rel_path in deleted["photo_paths"]:
@@ -1017,6 +1028,119 @@ def create_app(
                 "assets": serialize_version(version, session_id),
             }
         }
+
+    def get_desktop_profile(session_id: str, pet_id: str) -> dict:
+        pet = db.get_pet(session_id, pet_id)
+        if pet and pet["active_version_id"]:
+            return pet
+        if pet_id == DEFAULT_WALLPAPER_PET_ID:
+            wallpaper = _build_default_wallpaper(config.assets_dir, _load_assets_manifest(config.assets_dir))
+            if wallpaper:
+                return wallpaper["pet"]
+        raise HTTPException(404, "请先为这只宠物生成车机壁纸")
+
+    def desktop_image_path(session_id: str, pet_id: str) -> Path:
+        return config.data_dir / "desktop-pets" / session_id / f"{pet_id}.png"
+
+    def serialize_desktop_pet(pet: dict, session_id: str, path: Path) -> dict:
+        suffix = _session_suffix(session_id)
+        separator = "&" if suffix else "?"
+        return {
+            "id": pet["id"],
+            "name": pet["name"],
+            "species": pet["species"],
+            "image_url": f"/api/media/desktop-pets/{pet['id']}{suffix}{separator}v={path.stat().st_mtime_ns}",
+        }
+
+    async def desktop_source(pet: dict, photo: UploadFile | None) -> bytes:
+        if photo is not None:
+            raw = await photo.read(config.max_upload_bytes + 1)
+            if len(raw) > config.max_upload_bytes:
+                raise HTTPException(413, f"上传照片不能超过 {config.max_upload_bytes // (1024 * 1024)} MB")
+        else:
+            stored = pet.get("original_photo_path")
+            if stored:
+                path = worker.resolve_data_path(stored)
+            elif pet["id"] == DEFAULT_WALLPAPER_PET_ID:
+                path = config.assets_dir / "default-wallpaper" / "idle.jpg"
+            else:
+                raise HTTPException(422, "当前档案没有原照片，请上传一张宠物照片")
+            if not path.is_file():
+                raise HTTPException(422, "档案原照片缺失，请重新上传")
+            raw = await asyncio.to_thread(path.read_bytes)
+        try:
+            return await asyncio.to_thread(normalize_photo, raw)
+        except PhotoValidationError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+    @app.get("/api/assets/desktop-pets/{species}")
+    def get_desktop_preset(species: Literal["cat", "dog", "bird"]):
+        """读取内置桌宠的透明素材。species 为预设物种，返回 WebP 文件。"""
+        if species == "bird":
+            path = config.assets_dir / "desktop-pets" / "bird.webp"
+        else:
+            path = config.assets_dir / "decoration" / f"mock-{species}.webp"
+        if not path.is_file():
+            raise HTTPException(404, "桌宠素材不存在")
+        return FileResponse(path, media_type="image/webp")
+
+    @app.get("/api/desktop-pets")
+    def list_desktop_pets(request: Request):
+        """列出当前会话中已生成的桌宠，名字取自关联的壁纸档案。"""
+        session_id = resolve_session_id(request)
+        profiles = [pet for pet in db.list_pets(session_id) if pet["active_version_id"]]
+        default_path = desktop_image_path(session_id, DEFAULT_WALLPAPER_PET_ID)
+        if default_path.is_file():
+            profiles.append(get_desktop_profile(session_id, DEFAULT_WALLPAPER_PET_ID))
+        return {"pets": [
+            serialize_desktop_pet(pet, session_id, path)
+            for pet in profiles
+            if (path := desktop_image_path(session_id, pet["id"])).is_file()
+        ]}
+
+    @app.post("/api/desktop-pets/{pet_id}/recognize")
+    async def recognize_desktop_pet(request: Request, pet_id: str, photo: UploadFile | None = File(None)):
+        """对上传照片或档案原照运行物种识别，返回识别到的物种及是否匹配档案。"""
+        pet = get_desktop_profile(resolve_session_id(request), pet_id)
+        source = await desktop_source(pet, photo)
+        try:
+            match = await asyncio.to_thread(desktop_renderer.recognize, source)
+        except DesktopPetPhotoError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        return {"species": match.species, "matches_profile": match.species == pet["species"]}
+
+    @app.post("/api/desktop-pets/{pet_id}")
+    async def generate_desktop_pet(request: Request, pet_id: str, photo: UploadFile | None = File(None)):
+        """从照片生成透明桌宠，返回关联档案的名称、物种和新素材地址。"""
+        session_id = resolve_session_id(request)
+        pet = get_desktop_profile(session_id, pet_id)
+        source = await desktop_source(pet, photo)
+        try:
+            image = await asyncio.to_thread(desktop_renderer.render, source, pet["species"])
+        except DesktopPetPhotoError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+        # 仅在成品可用后替换已发布的素材，保留当前壁纸和之前的桌宠。
+        pet = get_desktop_profile(session_id, pet_id)
+        path = desktop_image_path(session_id, pet["id"])
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_name(f"{path.stem}-{uuid.uuid4().hex}.part")
+        try:
+            temporary.write_bytes(image)
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
+        return {"pet": serialize_desktop_pet(pet, session_id, path)}
+
+    @app.get("/api/media/desktop-pets/{pet_id}")
+    def get_desktop_pet_image(request: Request, pet_id: str):
+        """按会话和档案读取生成的透明 PNG。"""
+        session_id = resolve_session_id(request)
+        pet = get_desktop_profile(session_id, pet_id)
+        path = desktop_image_path(session_id, pet["id"])
+        if not path.is_file():
+            raise HTTPException(404, "桌宠尚未生成")
+        return FileResponse(path, media_type="image/png")
 
     @app.get("/api/media/pets/{pet_id}/original")
     def get_pet_original_photo(request: Request, pet_id: str):

@@ -53,6 +53,8 @@ const routeLabel = computed(() => {
       return "生成过场";
     case "wallpaper":
       return "桌面壁纸";
+    case "desktop-pets":
+      return "桌宠";
     case "debug":
       return "生成调试";
     default:

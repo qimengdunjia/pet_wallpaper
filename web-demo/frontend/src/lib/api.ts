@@ -8,9 +8,12 @@ import type {
   DebugPreset,
   DebugProvider,
   DebugRun,
+  DebugScene,
   DecorationAccessory,
   DecorationBackground,
   DecorationChoice,
+  DesktopPet,
+  DesktopPetSpecies,
   Gender,
   GenerationJob,
   PetProfile,
@@ -90,6 +93,32 @@ export function unlockGenerationSettings(password: string): Promise<{ token: str
 export async function fetchPets(): Promise<PetProfile[]> {
   const data = await requestJson<{ pets: PetProfile[] }>("/api/pets");
   return data.pets;
+}
+
+/** 读取当前演示会话的自定义桌宠清单。 */
+export async function fetchDesktopPets(): Promise<DesktopPet[]> {
+  return (await requestJson<{ pets: DesktopPet[] }>("/api/desktop-pets")).pets;
+}
+
+/** 用上传照片或壁纸档案原照识别物种，返回与档案的匹配结果。 */
+export function recognizeDesktopPet(petId: string, photo: File | null) {
+  const body = new FormData();
+  if (photo) body.set("photo", photo);
+  return requestJson<{ species: DesktopPetSpecies; matches_profile: boolean }>(
+    `/api/desktop-pets/${encodeURIComponent(petId)}/recognize`,
+    { method: "POST", body },
+  );
+}
+
+/** 直接生成指定档案的桌宠透明素材，返回生成后的桌宠信息。 */
+export async function generateDesktopPet(petId: string, photo: File | null): Promise<DesktopPet> {
+  const body = new FormData();
+  if (photo) body.set("photo", photo);
+  const data = await requestJson<{ pet: DesktopPet }>(`/api/desktop-pets/${encodeURIComponent(petId)}`, {
+    method: "POST",
+    body,
+  });
+  return data.pet;
 }
 
 export async function createPet(input: {
@@ -220,14 +249,14 @@ export function fetchDebugMeta(token: string): Promise<DebugMeta> {
   });
 }
 
-/** 根据分支、媒体类型与物种装扮参数生成与正式流程一致的预设提示词。 */
+/** 请求对应供应商、媒体类型和物种的壁纸或桌宠预设提示词。 */
 export function fetchDebugPresetPrompt(
   token: string,
   input: {
     provider: DebugProvider;
     media_type: DebugMediaType;
     preset: DebugPreset;
-    species: Species;
+    species: DesktopPetSpecies;
     background?: DecorationBackground;
     accessory?: DecorationAccessory;
     include_decoration_constraint?: boolean;
@@ -273,6 +302,7 @@ export async function submitDebugRun(
   input: {
     provider: DebugProvider;
     mediaType: DebugMediaType;
+    scene?: DebugScene;
     params: Record<string, unknown>;
     presetLabel?: string;
     primaryFile?: File | null;
@@ -284,6 +314,7 @@ export async function submitDebugRun(
   const form = new FormData();
   form.append("provider", input.provider);
   form.append("media_type", input.mediaType);
+  if (input.scene) form.append("scene", input.scene);
   form.append("params_json", JSON.stringify(input.params));
   if (input.presetLabel) form.append("preset_label", input.presetLabel);
   if (input.primaryFile) {

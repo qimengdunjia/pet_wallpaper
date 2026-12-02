@@ -2,6 +2,7 @@
 <script setup lang="ts">
 import { computed } from "vue";
 import wallpaperDog from "@/assets/mastergo/wallpaper-dog.png";
+import { desktopPetState } from "@/stores/desktopPetStore";
 import { getDefaultPet, getFirstReadyPet, petState } from "@/stores/petStore";
 import { activatePetWallpaper } from "@/stores/playerStore";
 import { guardParkedAction, setRoute, showToast, systemState } from "@/stores/systemStore";
@@ -49,6 +50,11 @@ function handleAddPet() {
   systemState.onboardingSpeciesMode = null;
   setRoute("onboarding-species");
 }
+
+function openDesktopPets() {
+  desktopPetState.returnRoute = "home";
+  setRoute("desktop-pets");
+}
 </script>
 
 <template>
@@ -89,6 +95,7 @@ function handleAddPet() {
           >
             + 新增宠物
           </button>
+          <button class="btn btn-ghost" @click="openDesktopPets">桌宠</button>
         </div>
       </div>
 

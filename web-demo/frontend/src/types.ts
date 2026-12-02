@@ -13,7 +13,17 @@ export type RouteView =
   | "onboarding-decoration"
   | "generating"
   | "wallpaper"
+  | "desktop-pets"
   | "debug";
+
+export type DesktopPetSpecies = Species | "bird";
+
+export interface DesktopPet {
+  id: string;
+  name: string; // 自定义桌宠沿用车机壁纸的宠物档案名
+  species: DesktopPetSpecies;
+  image_url: string;
+}
 
 export type DecorationBackground = "cream" | "pink" | "blue" | "lavender";
 export type DecorationAccessory = "none" | "bow-tie" | "bandana" | "glasses" | "santa-hat";
@@ -120,7 +130,10 @@ export interface AppConfig {
 
 export type DebugProvider = "comfyui" | "kling";
 export type DebugMediaType = "image" | "video";
-export type DebugPreset = "portrait" | "idle" | "idle-video" | "left" | "center" | "right";
+export type DebugScene = "wallpaper" | "desktop";
+export type DebugPreset =
+  | "portrait" | "idle" | "idle-video" | "left" | "center" | "right"
+  | "desktop-idle" | "desktop-music" | "desktop-click" | "desktop-drag";
 export type DebugRunStatus = "queued" | "running" | "ready" | "failed" | "cancelled";
 
 export interface ComfyUIImageParams {
@@ -300,6 +313,7 @@ export interface DebugRun {
   id: string;
   provider: DebugProvider;
   media_type: DebugMediaType;
+  scene?: DebugScene; // 未标记场景的历史任务使用壁纸调试台。
   preset_label: string;
   status: DebugRunStatus;
   stage: string;
