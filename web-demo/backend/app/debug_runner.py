@@ -80,24 +80,75 @@ DESKTOP_VIDEO_DURATION = 4
 DESKTOP_DRAG_VIDEO_DURATION = 3
 DESKTOP_SPECIES_NAMES = {"cat": "猫咪", "dog": "狗狗", "bird": "鸟"}
 DESKTOP_CHROMA = {"cat": "00FF00", "dog": "00FF00", "bird": "0000FF"}  # 蓝幕保留鹦鹉的绿色羽毛
-DESKTOP_DRAG_POSES = {
+DESKTOP_SUBJECT_DETAILS = {
     "cat": (
-        "猫咪已被轻柔垂直提起，身体悬空、正面朝向镜头，头部端正、不侧身不歪头；"
-        "两只前肘贴近胸侧，前爪在胸前微曲悬空、一高一低略微错落，呈正在空中轻轻交替划动的瞬间；"
-        "两条后腿在身下自然垂悬离地、左右微弯略微错落，似在轻轻交替蹬动；"
-        "尾巴从双腿之间自然垂落并向一侧轻柔弯摆出弧度。"
+        "品种体型特征、头脸比例、五官样式、眼睛形态大小与虹膜配色、鼻头颜色与嘴部轮廓、"
+        "耳朵形状大小、毛发长度与质感、配色分布、脸部与身体的不对称斑块及花纹图案"
     ),
     "dog": (
-        "狗狗已被轻柔垂直提起，身体悬空、正面朝向镜头，头部端正、不侧身不歪头；"
-        "两只前腿在胸前自然微曲悬空、一高一低略微错落，呈正在空中轻轻交替划水的瞬间；"
-        "两条后腿在身下自然垂悬离地、左右微弯略微错落，似在轻轻交替蹬动；"
-        "双腿之间自然垂落一条尾巴并向一侧轻柔弯摆出弧度。"
+        "品种体型特征、头脸比例、吻部长度、五官样式、眼睛形态大小与配色、鼻头颜色与嘴部形态、"
+        "耳朵形状大小与垂立状态、毛发卷曲度与长度质感、配色分布及花纹图案"
+    ),
+    "bird": (
+        "品种体型特征、头身比例、冠羽形态、鸟喙形状与配色、眼睛形态大小与眼周花纹、"
+        "颊斑位置与颜色、羽毛质感与羽色分布层次、翅尾花纹及爪部特征"
+    ),
+}
+DESKTOP_EXPRESSIONS = {
+    "cat": (
+        "保持 {ref} 原有的头顶轮廓、耳朵形态与毛色花纹、眼距、脸颊毛发走向与面部结构完全不变，"
+        "嘴巴自然闭合，保持 {ref} 原有的自然放松神态；双眼自然睁开，完全沿用 {ref} 的眼睛造型、大小、虹膜配色与表现方式。"
+    ),
+    "dog": (
+        "保持 {ref} 原有的头顶轮廓、耳朵形态与毛色细节、眼距、吻部比例与脸颊毛发走向完全不变，"
+        "保持 {ref} 原有的面部结构、嘴部形态与自然亲切的神态；双眼自然睁开，完全沿用 {ref} 的眼睛造型、大小、配色与表现方式。"
+    ),
+    "bird": (
+        "保持 {ref} 原有的头顶轮廓、冠羽形态、眼周与颊部花纹、鸟喙造型颜色与面部结构完全不变，"
+        "保持 {ref} 原有的自然灵动神态；双眼自然睁开，完全沿用 {ref} 的眼睛造型、大小、配色与表现方式。"
+    ),
+}
+DESKTOP_IDLE_POSES = {
+    "cat": (
+        "猫咪自然端正坐稳，双前腿自然并立支撑、前爪与后脚掌稳稳落在同一水平面上，"
+        "头部、颈部、躯干、四肢与尾巴（自然收在身侧或身后）完整入画。"
+        "若 {ref} 原为半身照、特写、俯拍、侧身或躺姿，必须按 {ref} 原有的品种体型、毛色花纹与视觉风格自然补全全身躯干、四肢与脚掌，"
+        "绝不沿用原图的局部裁切或躺卧构图。"
+    ),
+    "dog": (
+        "狗狗自然端正坐稳，双前腿自然并立支撑、前爪与后脚掌稳稳落在同一水平面上，"
+        "头部、颈部、躯干、四肢与尾巴（自然收在身侧或身后）完整入画。"
+        "若 {ref} 原为半身照、特写、俯拍、侧身或躺姿，必须按 {ref} 原有的品种体型、毛色花纹与视觉风格自然补全全身躯干、四肢与脚掌，"
+        "绝不沿用原图的局部裁切或躺卧构图。"
+    ),
+    "bird": (
+        "双翅自然收拢贴在身侧，双脚自然并立站稳在同一水平面上，"
+        "头冠、身体、收拢的双翅、双爪与尾羽完整入画。"
+        "若 {ref} 原为半身照、特写或侧身姿态，必须按 {ref} 原有的品种体型、羽色花纹与视觉风格自然补全全身轮廓与双脚，"
+        "绝不沿用原图的局部裁切或侧身构图。"
+    ),
+}
+DESKTOP_DRAG_POSES = {
+    "cat": (
+        "猫咪已被轻柔垂直提起，全身纵向舒展并完全身体悬空离地、正面朝向镜头，头部端正、不侧身不歪头；"
+        "两只前肘贴近胸侧，前爪抬至胸前微曲悬空、一高一低略微错落，呈正在空中轻轻交替划动的瞬间；"
+        "两条后腿在身下自然伸直垂悬离地、左右微弯略微错落，似在轻轻交替蹬动；"
+        "尾巴从双腿之间自然垂落并向一侧轻柔弯摆出弧度；"
+        "整个胸腹、下腹与后腿内侧均覆满与 {ref} 一致的浓密蓬松毛发，外观柔软干净可爱。"
+    ),
+    "dog": (
+        "狗狗已被轻柔垂直提起，全身纵向舒展并完全身体悬空离地、正面朝向镜头，头部端正、不侧身不歪头；"
+        "两只前腿抬至胸前自然微曲悬空、一高一低略微错落，呈正在空中轻轻交替划水的瞬间；"
+        "两条后腿在身下自然伸直垂悬离地、左右微弯略微错落，似在轻轻交替蹬动；"
+        "双腿之间自然垂落一条尾巴并向一侧轻柔弯摆出弧度；"
+        "整个胸腹、下腹与后腿内侧均覆满与 {ref} 一致的浓密蓬松毛发，外观柔软干净可爱。"
     ),
     "bird": (
         "鸟已在空中正面悬停，身体端正竖直、头颈端正平视，不侧身不斜飞；"
         "双翼从身侧对称向斜上方轻快抬起并略微弯曲，呈正在空中持续扇翅的动态瞬间，"
         "翼尖完整可见且与画面左右边缘留有充裕留白；"
-        "尾羽在身下自然微展，双爪收在腹部下方。"
+        "尾羽在身下自然微展，双爪收在腹部下方；"
+        "双翼内外侧与胸腹羽毛自然延续 {ref} 原有的羽色分布与羽毛质感。"
     ),
 }
 # 桌宠动作按 (标签, 物种 -> (画面约束, 动作过程)) 维护，ComfyUI 与可灵共用同一份动作源模板。
@@ -476,6 +527,82 @@ class SaveGenerationPresetRequest(PresetPromptRequest):
         return stored
 
 
+def _build_desktop_image_prompt(species: str, drag_pose: bool, reference: str) -> str:
+    """参照壁纸待机图的高保真结构，构造桌宠 1:1 待机图与拖动姿势图提示词。"""
+    name = DESKTOP_SPECIES_NAMES[species]
+    color = "蓝" if species == "bird" else "绿"
+    chroma = DESKTOP_CHROMA[species]
+    chroma_spec = (
+        f"纯正高饱和数字纯蓝（#{chroma}，RGB(0, 0, 255)，不含绿色成分、绝不偏青蓝或宝蓝）"
+        if species == "bird"
+        else f"纯正高饱和数字纯绿（#{chroma}，RGB(0, 255, 0)）"
+    )
+    details = DESKTOP_SUBJECT_DETAILS[species]
+    expression = DESKTOP_EXPRESSIONS[species].format(ref=reference)
+    align_point = "鸟喙" if species == "bird" else "鼻尖"
+    edge_parts = "冠羽、双翼、双爪或尾羽" if species == "bird" else "头部、耳朵、四肢或尾巴"
+    coat_word = "羽色" if species == "bird" else "毛色"
+
+    if drag_pose:
+        action_summary = (
+            "将鸟重绘为正面展翼悬停在空中的飞行姿态"
+            if species == "bird"
+            else f"将{name}重绘为被垂直提起、全身纵向舒展悬空的动态姿势（前爪抬至胸前微曲悬空，双后腿自然向下垂悬离地）"
+        )
+        header = (
+            f"{reference} 为宠物参考图。生成一张 1:1 正方形的全身完整画面，严格遵循以下分工："
+            f"{action_summary}；"
+            f"{name}的头脸外貌、{coat_word}花纹与视觉风格完全保持与 {reference} 一致不变；"
+            f"背景为均匀的{chroma_spec}；{name}不佩戴任何装饰物。"
+        )
+        subject_section = (
+            f"主体严格还原（外貌与画风保持 {reference} 不变，身体姿态按下方悬空动作全新重绘）："
+            f"{reference} 中的{name}作为唯一动物主体，其头脸外观与视觉风格必须与 {reference} 一模一样，"
+            f"完全保留 {reference} 的视觉风格、图像媒介、表面质感、抽象程度、色彩体系，"
+            f"以及{name}的{details}与细节精细度，不做任何风格改动；"
+            f"不要给{name}穿衣或佩戴任何饰品，不擅自添加 {reference} 中不存在的纹理、花纹、斑点或额外特征。"
+        )
+        pose_desc = DESKTOP_DRAG_POSES[species].format(ref=reference)
+        pose_section = (
+            f"构图与姿态：全新 1:1 方形全身构图，严格正面平视，{name}居中且胸腹正对镜头，"
+            f"{align_point}、双眼中心与画面竖直中轴线对齐。{pose_desc}"
+            f"主体整体缩放至仅占画面高度的 60%–65%，头顶上方与脚底下方各留出约 15%–20% 的宽裕纯{color}色幕留白，"
+            f"身体左右两侧同样留有充裕留白，不贴边、不裁切{edge_parts}。{expression}"
+        )
+    else:
+        header = (
+            f"{reference} 为宠物参考图。生成一张 1:1 正方形的全身完整画面，严格遵循以下分工："
+            f"背景为均匀的{chroma_spec}；"
+            f"{name}的外貌特征与视觉风格保持与 {reference} 一致不变；"
+            f"{name}不佩戴任何装饰物。"
+        )
+        subject_section = (
+            f"主体严格还原（外貌与风格保持 {reference} 不变）：{reference} 中的{name}作为唯一动物主体，"
+            f"其外观与视觉风格必须与 {reference} 一模一样，完全保留 {reference} 的视觉风格、图像媒介、表面质感、"
+            f"抽象程度、边缘轮廓特征、色彩体系，以及{name}的{details}与细节精细度，不做任何风格改动；"
+            f"不要给{name}穿衣或佩戴任何饰品，不擅自添加 {reference} 中不存在的纹理、花纹、斑点或额外特征。"
+        )
+        pose_desc = DESKTOP_IDLE_POSES[species].format(ref=reference)
+        pose_section = (
+            f"构图与姿态：全新 1:1 方形全身构图，正面平视镜头，{name}位于画面正中央，头部端正，不歪头、不侧身；"
+            f"{align_point}、双眼中心与画面竖直中轴线对齐。{pose_desc}"
+            f"主体整体约占画面高度的 62%–68%，头顶上方、脚底下方及身体左右两侧均留出明显且充裕的纯{color}色幕留白，"
+            f"不贴边、不裁切{edge_parts}。{expression}"
+        )
+
+    scene_section = (
+        f"场景背景与抠像要求：背景重新渲染为如数字纯色填充般绝对平滑、均匀、零噪点、零纹理笔触的{chroma_spec}，"
+        f"铺满主体四周的全部区域，无渐变、无阴影、无地面投影、无反光。"
+        f"{name}本体以及整体明暗光线必须 100% 沿用 {reference} 原有的视觉风格、清晰度、材质纹理、轮廓特征与色彩饱和度来呈现，"
+        f"主体边缘干净利落、无{color}光溢色或半透明杂边，眼睛虹膜颜色与{coat_word}完全忠于 {reference}，绝不沾染纯{color}色幕反光或改变原有画风。"
+    )
+    cleanup = (
+        f"去除 {reference} 原有的背景、贴纸、文字水印与多余装饰物（包括原有项圈、铃铛、胸背带、牵引绳或衣物）。"
+        f"画面中只有这一只{name}，无手部、无其他道具、无其他动物、无人物、无文字、无水印。"
+    )
+    return "\n\n".join([header, subject_section, pose_section, scene_section, cleanup])
+
+
 def _build_desktop_preset(req: PresetPromptRequest) -> dict[str, Any]:
     """按请求的物种和动作返回方形色幕预设，以及供应商对应的参考帧参数。"""
     name = DESKTOP_SPECIES_NAMES[req.species]
@@ -486,23 +613,8 @@ def _build_desktop_preset(req: PresetPromptRequest) -> dict[str, Any]:
         reference = refs[0] if req.provider == "kling" else "<Picture 1>"
         drag_pose = req.preset == "desktop-drag-pose"
         image_label = "拖动姿势图" if drag_pose else "待机图"
-        if drag_pose:
-            pose = DESKTOP_DRAG_POSES[req.species]
-            framing_prompt = (
-                f"方形全身构图，严格正面平视，宠物居中且胸腹正对镜头。{pose}"
-                f"主体约占画面高度 60%–65%，头顶、脚底及身体两侧保留充裕活动余量。"
-            )
-        else:
-            pose = "翅膀收在身侧，双脚自然站稳。" if req.species == "bird" else "自然坐稳，身体与四肢完整可见。"
-            framing_prompt = (
-                f"方形全身构图，正面平视，宠物居中。{pose}主体约占画面高度 65%，"
-                f"头顶、脚底及身体两侧保留活动余量。"
-            )
         return {
-            "prompt": (
-                f"以 {reference} 中的{name}为唯一主体，保留其头脸、配色、花纹和材质。"
-                f"{framing_prompt}{background}画面中只有宠物，无手部、道具、文字、水印。"
-            ),
+            "prompt": _build_desktop_image_prompt(req.species, drag_pose, reference),
             "recommended_params": {"width": 1024, "height": 1024} if req.provider == "comfyui" else {"aspect_ratio": "1:1"},
             "secondary_source": None,
             "preset_label": f"桌宠 · {image_label} · {name}",

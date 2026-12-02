@@ -14,7 +14,10 @@ from PIL import Image
 
 from app.comfyui_workflows import OUTPUT_NODE
 from app.config import Settings
-from app.debug_runner import KlingVideoParams, PresetPromptRequest, build_debug_meta, build_preset_prompt
+from app.debug_runner import (
+    KlingImageParams, KlingVideoParams, PresetPromptRequest, build_debug_meta, build_preset_prompt,
+    validate_debug_prompt,
+)
 from app.generation_settings import default_generation_settings
 from app.main import create_app
 
@@ -990,3 +993,43 @@ def test_desktop_video_presets_use_384_and_reuse_comfyui_prompt_for_kling(specie
                 prompt=kling["source_prompt"], model=model, last_frame_mode=mode, auto_format_prompt=True,
             ).final_prompt()
             assert final_text == rendered
+
+
+@pytest.mark.parametrize("species", ["cat", "dog", "bird"])
+@pytest.mark.parametrize("preset", ["desktop-idle", "desktop-drag-pose"])
+def test_desktop_image_presets_enforce_identity_fidelity_and_chroma_key(species: str, preset: str):
+    """验证桌宠待机图与拖动姿势图均具备参考壁纸级高保真约束、色幕规范与各模型参考图占位符。"""
+    expected_chroma = "#0000FF" if species == "bird" else "#00FF00"
+    for provider, model, expected_ref in (
+        ("comfyui", None, "<Picture 1>"),
+        ("kling", "kling-v3-omni", "<<<image_1>>>"),
+        ("kling", "kling-4.0", "@image_1"),
+    ):
+        res = build_preset_prompt(
+            PresetPromptRequest(provider=provider, media_type="image", preset=preset, species=species, model_name=model),
+            {},
+        )
+        prompt = res["prompt"]
+        assert prompt.startswith(f"{expected_ref} 为宠物参考图。")
+        assert "主体严格还原" in prompt
+        assert "视觉风格、图像媒介、表面质感" in prompt
+        assert expected_chroma in prompt
+        assert "去除" in prompt and "项圈" in prompt and "胸背带" in prompt
+        if preset == "desktop-idle":
+            assert "绝不沿用原图的局部裁切" in prompt
+        else:
+            assert "严格正面平视" in prompt
+            if species == "bird":
+                assert "正面悬停" in prompt and "不侧身不斜飞" in prompt
+            else:
+                assert "身体悬空" in prompt and "正面朝向镜头" in prompt and "不侧身不歪头" in prompt
+        if provider == "comfyui":
+            assert res["recommended_params"] == {"width": 1024, "height": 1024}
+        else:
+            assert res["recommended_params"] == {"aspect_ratio": "1:1"}
+            assert "<Picture 1>" not in prompt
+            validate_debug_prompt(
+                KlingImageParams(prompt=prompt, model_name=model, aspect_ratio="1:1"),
+                has_secondary=False,
+                run_id="desktop-img-check",
+            )
