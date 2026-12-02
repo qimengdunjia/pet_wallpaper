@@ -127,6 +127,7 @@ describe("DebugStudioView", () => {
 
   it("解锁后支持套用预设、修改 ComfyUI/可灵参数提交，并一键将产出图设为视频首帧", async () => {
     const submittedForms: Array<{ provider: string; mediaType: string; params: Record<string, unknown>; primarySource: string | null }> = [];
+    let saved: Record<string, unknown> | null = null;
 
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
@@ -143,6 +144,14 @@ describe("DebugStudioView", () => {
         return new Response(JSON.stringify({ online: true, endpoint: "http://127.0.0.1:18188", devices: [{ name: "RTX 5090", type: "cuda", vram_total_mb: 32768, vram_free_mb: 28000 }], models: { unets: [], weight_dtypes: [], clips: [], clip_types: [], vaes: [], loras: [], samplers: [], schedulers: [] } }), { status: 200 });
       }
       if (url === "/api/debug/preset-prompt") {
+        const input = JSON.parse(String(init?.body));
+        if (saved && input.provider === "comfyui" && input.preset === "portrait") {
+          const { prompt, custom_workflow, ...params } = saved;
+          return new Response(JSON.stringify({
+            prompt, recommended_params: params, saved: true, secondary_source: null,
+            preset_label: "正面照 · 猫咪",
+          }));
+        }
         return new Response(
           JSON.stringify({
             prompt: "<Picture 1> 正面照预设提示词",
@@ -152,6 +161,12 @@ describe("DebugStudioView", () => {
           }),
           { status: 200 },
         );
+      }
+      if (url === "/api/debug/generation-preset" && init?.method === "PUT") {
+        const input = JSON.parse(String(init.body));
+        expect(input).toMatchObject({ provider: "comfyui", media_type: "image", preset: "portrait", species: "cat" });
+        saved = input.params;
+        return new Response(JSON.stringify({ saved: true }));
       }
       if (url === "/api/debug/runs" && init?.method === "POST") {
         const form = init.body as FormData;
@@ -247,6 +262,15 @@ describe("DebugStudioView", () => {
 
     await wrapper.find('[data-testid="comfy-img-unet"]').setValue("my_custom_unet.safetensors");
     await wrapper.find('[data-testid="comfy-img-steps"]').setValue("10");
+    await wrapper.get('[data-testid="save-generation-preset-btn"]').trigger("click");
+    await flushPromises();
+    expect(saved).toMatchObject({ unet_name: "my_custom_unet.safetensors", steps: 10 });
+    const apply = wrapper.get('[data-testid="apply-preset-btn"]');
+    expect(apply.text()).toContain("载入已保存设置");
+    await wrapper.get('[data-testid="comfy-img-steps"]').setValue("4");
+    await apply.trigger("click");
+    await flushPromises();
+    expect((wrapper.get('[data-testid="comfy-img-steps"]').element as HTMLInputElement).value).toBe("10");
     await wrapper.find("form.form-panel").trigger("submit");
     await flushPromises();
 

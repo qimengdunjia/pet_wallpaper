@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import re
-from typing import Literal
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field, field_validator
 
 CLIP = "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors"
 DEFAULT_IMAGE_UNET = "minimax_h3_image_pruned_int8_convrot.safetensors"
@@ -187,3 +189,129 @@ def video_workflow(
         OUTPUT_NODE: _node("SaveVideo", video=["video", 0], filename_prefix=prefix, format="mp4", **{"format.codec": "h264"}),
     })
     return graph
+
+
+class ComfyUIImageParams(BaseModel):
+    """ComfyUI 图片生成调试参数。"""
+
+    base_url: str = ""
+    prompt: str = Field(min_length=1, max_length=6000)
+    auto_prefix_prompt: bool = True
+    width: int = Field(default=2560, ge=128, le=4096)
+    height: int = Field(default=1440, ge=128, le=4096)
+    seed: int = Field(default=49, ge=0, le=2**63 - 1)
+    steps: int = Field(default=6, ge=1, le=100)
+    cfg: float = Field(default=1.0, ge=0.0, le=30.0)
+    sampler_name: str = Field(default="euler", min_length=1, max_length=120)
+    scheduler: str = Field(default="simple", min_length=1, max_length=120)
+    denoise: float = Field(default=1.0, ge=0.0, le=1.0)
+    unet_name: str = Field(default=DEFAULT_IMAGE_UNET, min_length=1, max_length=260)
+    weight_dtype: str = Field(default="default", min_length=1, max_length=64)
+    clip_name: str = Field(default=CLIP, min_length=1, max_length=260)
+    clip_type: str = Field(default="minimax", min_length=1, max_length=64)
+    clip_device: str = Field(default="default", min_length=1, max_length=64)
+    vae_name: str = Field(default=DEFAULT_IMAGE_VAE, min_length=1, max_length=260)
+    flatten_secondary_rgba: bool = True
+    custom_workflow: dict[str, Any] | None = None
+
+    @field_validator("width", "height")
+    @classmethod
+    def check_multiple_of_8(cls, value: int) -> int:
+        if value % 8 != 0:
+            raise ValueError("图片宽高必须是 8 的倍数（MiniMax H3 推荐 32 的倍数）")
+        return value
+
+
+    def build_workflow(self, reference: str, prefix: str, *, secondary_reference: str | None = None) -> dict:
+        """按当前图片参数、主参考图与可选配饰图构建执行图，prefix 用于输出文件命名。"""
+        return image_workflow(
+            reference,
+            self.prompt,
+            (self.width, self.height),
+            self.seed,
+            prefix,
+            accessory_reference=secondary_reference,
+            unet_name=self.unet_name,
+            weight_dtype=self.weight_dtype,
+            clip_name=self.clip_name,
+            clip_type=self.clip_type,
+            clip_device=self.clip_device,
+            vae_name=self.vae_name,
+            steps=self.steps,
+            cfg=self.cfg,
+            sampler_name=self.sampler_name,
+            scheduler=self.scheduler,
+            denoise=self.denoise,
+            auto_prefix_prompt=self.auto_prefix_prompt,
+        )
+
+
+class ComfyUIVideoParams(BaseModel):
+    """ComfyUI 视频生成调试参数。"""
+
+    base_url: str = ""
+    prompt: str = Field(min_length=1, max_length=6000)
+    wrap_timeline: bool = True
+    soundscape: str = Field(default="None.", max_length=300)
+    non_diegetic_music: str = Field(default="None.", max_length=300)
+    use_same_last_frame: bool = True
+    sample_width: int = Field(default=DEFAULT_VIDEO_SAMPLE_SIZE[0], ge=128, le=4096)
+    sample_height: int = Field(default=DEFAULT_VIDEO_SAMPLE_SIZE[1], ge=128, le=4096)
+    output_width: int = Field(default=1920, ge=128, le=4096)
+    output_height: int = Field(default=1080, ge=128, le=4096)
+    fps: int = Field(default=FPS, ge=1, le=60)
+    duration_seconds: float = Field(default=4.0, ge=0.5, le=20.0)
+    model_frames: int | None = Field(default=None, ge=5, le=512)
+    seed: int = Field(default=49, ge=0, le=2**63 - 1)
+    sampler_name: str = Field(default="lcm", min_length=1, max_length=120)
+    sigmas: str = Field(default=DEFAULT_VIDEO_SIGMAS, min_length=1, max_length=500)
+    upscale_method: str = Field(default="bicubic", min_length=1, max_length=64)
+    crop: str = Field(default="center", min_length=1, max_length=64)
+    resample_strategy: str = Field(default="uniform", min_length=1, max_length=64)
+    unet_name: str = Field(default=DEFAULT_VIDEO_UNET, min_length=1, max_length=260)
+    weight_dtype: str = Field(default="default", min_length=1, max_length=64)
+    lora_name: str = Field(default=DEFAULT_VIDEO_LORA, max_length=260)
+    lora_strength: float = Field(default=1.0, ge=-5.0, le=5.0)
+    clip_name: str = Field(default=CLIP, min_length=1, max_length=260)
+    clip_type: str = Field(default="minimax", min_length=1, max_length=64)
+    clip_device: str = Field(default="default", min_length=1, max_length=64)
+    vae_name: str = Field(default=DEFAULT_VIDEO_VAE, min_length=1, max_length=260)
+    custom_workflow: dict[str, Any] | None = None
+
+    @field_validator("sample_width", "sample_height", "output_width", "output_height")
+    @classmethod
+    def check_even_dimensions(cls, value: int) -> int:
+        if value % 2 != 0:
+            raise ValueError("视频采样和输出宽高必须是偶数")
+        return value
+
+    def build_workflow(self, reference: str, prefix: str, *, last_frame_reference: str | None = None) -> dict:
+        """按当前视频参数、首帧与可选尾帧构建执行图，prefix 用于输出文件命名。"""
+        return video_workflow(
+            reference,
+            self.prompt,
+            (self.output_width, self.output_height),
+            self.seed,
+            prefix,
+            last_frame_reference=last_frame_reference,
+            sample_size=(self.sample_width, self.sample_height),
+            fps=self.fps,
+            duration_seconds=self.duration_seconds,
+            model_frames=self.model_frames,
+            unet_name=self.unet_name,
+            weight_dtype=self.weight_dtype,
+            lora_name=self.lora_name.strip() or None,
+            lora_strength=self.lora_strength,
+            clip_name=self.clip_name,
+            clip_type=self.clip_type,
+            clip_device=self.clip_device,
+            vae_name=self.vae_name,
+            sampler_name=self.sampler_name,
+            sigmas=self.sigmas,
+            upscale_method=self.upscale_method,
+            crop=self.crop,
+            resample_strategy=self.resample_strategy,
+            wrap_timeline=self.wrap_timeline,
+            soundscape=self.soundscape,
+            non_diegetic_music=self.non_diegetic_music,
+        )

@@ -12,17 +12,31 @@ import pytest
 from app.comfyui import ComfyUIGenerationProvider
 from app.comfyui_workflows import OUTPUT_NODE
 from app.config import Settings
+from app.debug_runner import SaveGenerationPresetRequest
 from app.decoration import PORTRAIT_IMAGE_SIZE
+from app.generation_settings import default_generation_settings
 
 PRIMARY = "http://primary:8188"
 SECONDARY = "http://secondary:8189"
 
 
-def test_confirmed_decoration_uses_original_photo_for_idle_and_idle_for_all_videos(tmp_path):
+@pytest.mark.parametrize("with_saved_presets", [False, True])
+def test_confirmed_decoration_uses_original_photo_for_idle_and_idle_for_all_videos(tmp_path, with_saved_presets):
     """断言装扮任务的正面照不会被作为待机图的输入，视频统一引用最终待机图。"""
     photo = tmp_path / "original.jpg"
     photo.write_bytes(b"user-original-photo")
     assets_dir = Path(__file__).resolve().parents[2] / "assets"
+    generation = default_generation_settings("comfyui")
+    if with_saved_presets:
+        generation["presets"] = {
+            slot: SaveGenerationPresetRequest(
+                provider="comfyui", species="dog", media_type=kind, preset=slot, params=params,
+            ).production_params()
+            for slot, kind, params in [
+                ("idle", "image", {"prompt": "已保存的待机图", "steps": 12, "width": 1280, "height": 720}),
+                ("left", "video", {"prompt": "已保存的左侧动作", "fps": 20, "seed": 77, "output_width": 1280}),
+            ]
+        }
 
     async def run():
         submissions = {}
@@ -55,13 +69,22 @@ def test_confirmed_decoration_uses_original_photo_for_idle_and_idle_for_all_vide
                         assert "#000000" not in conditioning["prompt"]
                         assert "#A3CEF7" in conditioning["prompt"]
                     else:
-                        assert (conditioning["width"], conditioning["height"]) == (2560, 1440)
+                        expected_size = (1280, 720) if with_saved_presets else (2560, 1440)
+                        assert (conditioning["width"], conditioning["height"]) == expected_size
                         assert conditioning["images.image_2"] == ["accessory_reference", 0]
                         assert graph["accessory_reference"]["inputs"]["image"] == "bow-tie.webp"
                         assert "#FADEE4" in conditioning["prompt"]
+                        if with_saved_presets:
+                            assert "已保存的待机图" in conditioning["prompt"]
+                            assert graph["sample"]["inputs"]["steps"] == 12
                 else:
                     assert graph["reference"]["inputs"]["image"] == "idle.png [output]"
                     assert conditioning["first_frame"] == conditioning["last_frame"]
+                    if stage == "left" and with_saved_presets:
+                        assert "已保存的左侧动作" in conditioning["prompt"]
+                        assert graph["noise"]["inputs"]["noise_seed"] == 77
+                        assert graph["video"]["inputs"]["fps"] == 20
+                        assert graph["scale_frames"]["inputs"]["width"] == 1280
                 return httpx.Response(200, json={"prompt_id": payload["prompt_id"]})
             if path == "/view":
                 return httpx.Response(200, content=b"media")
@@ -83,7 +106,7 @@ def test_confirmed_decoration_uses_original_photo_for_idle_and_idle_for_all_vide
         settings = Settings(comfyui_base_url=PRIMARY, assets_dir=assets_dir)
         async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
             provider = ComfyUIGenerationProvider(settings, client=client)
-            job = {"id": "abcdef123456", "photo_path": str(photo), "remote_tasks": remote}
+            job = {"id": "abcdef123456", "photo_path": str(photo), "remote_tasks": remote, "generation_config": generation}
             output = tmp_path / "output"
             portrait, videos = await provider.generate({**job, "portrait_only": True}, {"species": "dog"}, output, persist, progress)
             assert portrait.name == "portrait.png"

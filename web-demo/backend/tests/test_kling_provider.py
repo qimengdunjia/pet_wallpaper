@@ -461,6 +461,81 @@ def _resume_job(tmp_path: Path, stub: _KlingStub) -> dict:
     }
 
 
+def test_saved_presets_reach_new_kling_wallpaper_and_survive_restart(kling_stub):
+    """从保存接口到正式供应商请求，验证用途、装扮和任务快照。"""
+    settings, stub = kling_stub
+    settings = replace(settings, settings_password="preset-test")
+    route = "/api/debug/generation-preset"
+    left = {"provider": "kling", "media_type": "video", "preset": "left", "species": "cat"}
+    idle = {"provider": "kling", "media_type": "image", "preset": "idle", "species": "cat"}
+    photo = (settings.assets_dir / "samples" / "cat" / "sample-upload.jpg").read_bytes()
+
+    def unlock(client):
+        token = client.post("/api/settings/unlock", json={"password": "preset-test"}).json()["token"]
+        return {"Authorization": f"Bearer {token}"}
+
+    def app():
+        return create_app(settings, KlingGenerationProvider(
+            settings, AsyncClient(transport=httpx.MockTransport(stub.api)),
+        ))
+
+    with TestClient(app()) as client:
+        left_settings = {**left, "params": {
+            "prompt": "保存的左侧动作", "model": "kling-4.0", "duration": 7, "resolution": "720p",
+        }}
+        assert client.put(route, json=left_settings).status_code == 401
+        auth = unlock(client)
+        invalid = {**left_settings, "params": {**left_settings["params"], "last_frame_mode": "custom"}}
+        assert client.put(route, headers=auth, json=invalid).status_code == 422
+        assert client.put(route, headers=auth, json=left_settings).status_code == 200
+        assert client.put(route, headers=auth, json={**idle, "params": {
+            "prompt": "保存的待机图 #A3CEF7（浅蓝色）", "model_name": "kling-4.0", "resolution": "4k",
+        }}).status_code == 200
+        assert client.put(route, headers=auth, json={
+            **idle, "preset": "portrait", "params": {"prompt": "保存的正面照", "aspect_ratio": "1:1"},
+        }).status_code == 200
+        pet_id = client.post("/api/pets", json={"species": "cat"}).json()["pet"]["id"]
+        response = client.post(
+            "/api/generations", data={"pet_id": pet_id, "idempotency_key": "saved-preset", "require_decoration": "true"},
+            files={"photo": ("photo.jpg", photo, "image/jpeg")},
+        )
+        job_id = response.json()["job"]["id"]
+        _wait_status(client, job_id, "awaiting_decoration")
+        assert "保存的正面照" in stub.posts[0][1]["prompt"]
+
+    with TestClient(app()) as client:
+        auth = unlock(client)
+        loaded = client.post("/api/debug/preset-prompt", headers=auth, json=left).json()
+        assert loaded["saved"] and loaded["prompt"] == "保存的左侧动作"
+        assert loaded["recommended_params"]["duration"] == 7
+        other = client.post("/api/debug/preset-prompt", headers=auth, json={**left, "species": "dog"}).json()
+        assert not other.get("saved")
+        idle_loaded = client.post("/api/debug/preset-prompt", headers=auth, json={
+            **idle, "background": "pink", "accessory": "glasses",
+        }).json()
+        assert idle_loaded["background"] == "blue"
+        assert idle_loaded["secondary_source"] is None
+        assert "#A3CEF7" in idle_loaded["prompt"]
+        updated = {**left_settings, "params": {**left_settings["params"], "prompt": "后来更新的动作", "duration": 5}}
+        assert client.put(route, headers=auth, json=updated).status_code == 200
+        response = client.post("/api/generations/confirm", json={"choices": [
+            {"job_id": job_id, "background": "pink", "accessory": "glasses"},
+        ]})
+        assert response.status_code == 200
+        _wait_status(client, job_id, "ready")
+
+    image_path, image = stub.posts[1]
+    assert image_path == "/image-generation/kling-4.0" and image["settings"]["resolution"] == "4k"
+    text = image["contents"][0]["text"]
+    assert "保存的待机图 #FADEE4（浅粉色）" in text and "@image_2 为墨镜参考图" in text
+    assert image["contents"][2]["id"] == "image_2"
+    changed = [(path, body) for path, body in stub.posts[2:] if path.endswith("kling-4.0")]
+    assert len(changed) == 1
+    assert changed[0][1]["settings"] == {"duration": 7, "resolution": "720p"}
+    assert "保存的左侧动作" in changed[0][1]["contents"][0]["text"]
+    assert len(stub.posts) == 6
+
+
 @pytest.mark.parametrize("limit", [1, 2, 4])
 def test_video_concurrency_serializes_state(
     tmp_path: Path, kling_stub: tuple[Settings, _KlingStub], monkeypatch: pytest.MonkeyPatch, limit: int,

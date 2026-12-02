@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import json
 import logging
 import shutil
 import subprocess
@@ -218,7 +219,11 @@ class DesktopPetGenerator:
         folder.mkdir(parents=True)
         try:
             (folder / "source.jpg").write_bytes(source)
-            job = self.db.submit_desktop_job(session_id, pet["id"], job_id, request_key, pet["species"], self.provider)
+            presets = self.db.get_generation_presets(self.provider, pet["species"])
+            snapshot = {preset: presets[preset] for preset, _ in DESKTOP_STEPS.values() if preset in presets}
+            job = self.db.submit_desktop_job(
+                session_id, pet["id"], job_id, request_key, pet["species"], self.provider, snapshot,
+            )
         except Exception:
             shutil.rmtree(folder, ignore_errors=True)
             raise
@@ -331,6 +336,8 @@ class DesktopPetGenerator:
             else:
                 params.update(model=model, duration=self.settings.kling_video_duration,
                               resolution=self.settings.kling_video_resolution)
+        # 每个子任务读取整套生成开始时的设置快照。
+        params.update(json.loads(job.get("generation_presets_json") or "{}").get(preset, {}))
         self.db.create_debug_run(
             run_id=run_id, session_id=internal_session, provider=provider, media_type=media_type,
             preset_label=template["preset_label"], endpoint=endpoint, params=param_model.model_validate(params).model_dump(),

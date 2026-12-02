@@ -185,10 +185,34 @@ def styled_idle_prompt(
 
 def styled_video_prompt(base_prompt: str) -> str:
     """为动作提示词补充待机图外观一致性要求，返回完整视频提示词。"""
-    return (
-        base_prompt + "\n全程沿用首尾帧的背景颜色、宠物配饰、原有视觉风格和画面景别。"
+    constraint = (
+        "\n全程沿用首尾帧的背景颜色、宠物配饰、原有视觉风格和画面景别。"
         "保留画面底部前景与身体的遮挡关系，不露出原来隐藏的躯干、后肢或尾巴。"
     )
+    return base_prompt if constraint in base_prompt else base_prompt + constraint
+
+
+def render_saved_idle_prompt(
+    prompt: str, background: str, accessory: str = "none", *,
+    image_refs: tuple[str, str] = ("<Picture 1>", "<Picture 2>"),
+    apply_decoration: bool = False,
+) -> str:
+    """填入本次背景，按需补充装扮约束，返回实际使用的自定义待机图提示词。"""
+    color = f"{BACKGROUNDS[background]}（{BACKGROUND_NAMES[background]}）"
+    prompt = prompt.replace("{{BACKGROUND}}", color)
+    if not apply_decoration:
+        return prompt
+    rule = f"本次装扮以此为准：背景使用干净均匀的 {color}。"
+    if accessory == "none":
+        rule += "宠物不佩戴配饰。"
+    else:
+        name, position, detail = ACCESSORY_PROMPTS[accessory]
+        # 复用无配饰预设时，替换预设的固定禁令，让本次选择的配饰生效。
+        prompt = prompt.replace("动物不佩戴任何装饰物。", "").replace(
+            "不要给动物穿衣或佩戴任何饰品，", f"除{name}外，不要给动物穿衣或佩戴其他饰品，",
+        )
+        rule += f"{image_refs[1]} 为{name}参考图，保留{name}的原有外形与色调，{detail}{position}。"
+    return f"{prompt}\n\n{rule}"
 
 
 def prepare_portrait(source: Path, target: Path) -> None:

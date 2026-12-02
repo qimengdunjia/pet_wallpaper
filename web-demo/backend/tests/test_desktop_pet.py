@@ -64,7 +64,8 @@ def test_desktop_pet_resumes_generation_and_publishes_only_complete_model_bundle
     monkeypatch.setattr(DebugRunner, "_comfy_json", comfy_json)
     monkeypatch.setattr(DebugRunner, "_comfy_download", download)
     assets_dir = Path(__file__).resolve().parents[2] / "assets"
-    settings = Settings(data_dir=tmp_path / "data", assets_dir=assets_dir, comfyui_poll_seconds=0.02)
+    settings = Settings(data_dir=tmp_path / "data", assets_dir=assets_dir, comfyui_poll_seconds=0.02,
+                        settings_password="desktop-test")
     headers = {"X-Demo-Session": "desk-model"}
     route = "/api/desktop-pets/preset-dog"
 
@@ -78,6 +79,14 @@ def test_desktop_pet_resumes_generation_and_publishes_only_complete_model_bundle
         raise AssertionError(response)
 
     with TestClient(create_app(settings)) as client:
+        token = client.post("/api/settings/unlock", json={"password": "desktop-test"}).json()["token"]
+        save_headers = {"Authorization": f"Bearer {token}"}
+        preset = {
+            "species": "dog", "provider": "comfyui", "media_type": "video", "preset": "desktop-music",
+            "params": {"prompt": "已保存的音乐动作", "sample_width": 384, "sample_height": 384,
+                       "output_width": 384, "output_height": 384, "fps": 18},
+        }
+        assert client.put("/api/debug/generation-preset", headers=save_headers, json=preset).status_code == 200
         first = client.post(route, headers=headers, data={"request_key": "first"})
         assert first.status_code == 202
         job = first.json()["job"]
@@ -88,6 +97,8 @@ def test_desktop_pet_resumes_generation_and_publishes_only_complete_model_bundle
         assert client.get(early_url, headers=headers).status_code == 404
         duplicate = client.post(route, headers=headers, data={"request_key": "duplicate"}).json()["job"]
         assert duplicate["id"] == job["id"]
+        preset["params"].update(prompt="更新后的音乐动作", fps=30)
+        assert client.put("/api/debug/generation-preset", headers=save_headers, json=preset).status_code == 200
 
     blocked = False
     with TestClient(create_app(settings)) as client:
@@ -98,6 +109,9 @@ def test_desktop_pet_resumes_generation_and_publishes_only_complete_model_bundle
         assert pet["id"] == "preset-dog"
         assert list(pet["videos"]) == ["idle", "music", "click", "drag"]
         assert [graph[OUTPUT_NODE]["class_type"] for graph in graphs.values()] == ["SaveImage"] * 2 + ["SaveVideo"] * 4
+        music_graph = list(graphs.values())[3]
+        assert "已保存的音乐动作" in music_graph["conditioning"]["inputs"]["prompt"]
+        assert music_graph["video"]["inputs"]["fps"] == 18
         for graph in graphs.values():
             if graph[OUTPUT_NODE]["class_type"] == "SaveVideo":
                 assert (graph["conditioning"]["inputs"]["width"], graph["conditioning"]["inputs"]["height"]) == (384, 384)

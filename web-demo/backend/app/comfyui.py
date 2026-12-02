@@ -14,9 +14,9 @@ from urllib.parse import quote
 import httpx
 from PIL import Image
 
-from .comfyui_workflows import OUTPUT_NODE, image_workflow, video_workflow
+from .comfyui_workflows import ComfyUIImageParams, ComfyUIVideoParams, OUTPUT_NODE, image_workflow, video_workflow
 from .config import Settings
-from .decoration import PORTRAIT_IMAGE_SIZE, portrait_prompt, styled_idle_prompt, styled_video_prompt
+from .decoration import PORTRAIT_IMAGE_SIZE, portrait_prompt, render_saved_idle_prompt, styled_idle_prompt, styled_video_prompt
 from .generation_settings import default_generation_settings
 from .providers import BaseGenerationProvider, PersistRemoteFn, ProgressFn, ProviderError
 
@@ -249,6 +249,7 @@ class ComfyUIGenerationProvider(BaseGenerationProvider):
         current_progress = job.get("progress", 0)
         portrait_only = job.get("portrait_only")
         decoration = job.get("decoration")
+        presets = config.get("presets", {})
 
         async def advance(stage: str, progress: int) -> None:
             nonlocal current_progress
@@ -263,10 +264,14 @@ class ComfyUIGenerationProvider(BaseGenerationProvider):
             if not record.get("provider_id"):
                 is_image = stage in {"idle", "portrait"}
                 kind = "image" if is_image else "video"
-                prompt = prompts[prompt_key]
-                if stage == "portrait":
+                saved = presets.get(stage)
+                prompt = saved["prompt"] if saved else prompts[prompt_key]
+                if saved and stage == "idle":
+                    choices = decoration or {"background": saved["background"], "accessory": "none"}
+                    prompt = render_saved_idle_prompt(prompt, **choices, apply_decoration=bool(decoration))
+                elif not saved and stage == "portrait":
                     prompt = portrait_prompt(prompt, pet["species"])
-                elif decoration:
+                elif decoration and stage != "portrait":
                     prompt = styled_idle_prompt(prompt, decoration, pet["species"]) if is_image else styled_video_prompt(prompt)
                 size = PORTRAIT_IMAGE_SIZE if stage == "portrait" else (config[f"{kind}_width"], config[f"{kind}_height"])
                 prefix = f"pet_wallpaper_demo/{job_id}/{stage}"
@@ -276,9 +281,16 @@ class ComfyUIGenerationProvider(BaseGenerationProvider):
                         filename = f"{decoration['accessory']}.webp"
                         accessory_reference = await self._upload(
                             endpoint, self.settings.assets_dir / "decoration" / filename, f"{job_id}-{filename}",
-                            flatten_rgba=True,
+                            flatten_rgba=saved["flatten_secondary_rgba"] if saved else True,
                         )
-                    graph = image_workflow(reference, prompt, size, seed, prefix, accessory_reference=accessory_reference)
+                    if saved:
+                        params = ComfyUIImageParams.model_validate({**saved, "prompt": prompt})
+                        graph = params.build_workflow(reference, prefix, secondary_reference=accessory_reference)
+                    else:
+                        graph = image_workflow(reference, prompt, size, seed, prefix, accessory_reference=accessory_reference)
+                elif saved:
+                    params = ComfyUIVideoParams.model_validate({**saved, "prompt": prompt})
+                    graph = params.build_workflow(reference, prefix)
                 else:
                     graph = video_workflow(reference, prompt, size, seed, prefix)
                 task_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"pet-wallpaper-demo/{job_id}/{stage}"))

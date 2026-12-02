@@ -12,12 +12,12 @@ import time
 import uuid
 from io import BytesIO
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, get_args
 from urllib.parse import quote, urlparse
 
 import httpx
 from PIL import Image, UnidentifiedImageError
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, model_validator
 
 from .comfyui import _compress_reference, _flatten_rgba_to_white, _queue_prompt_ids
 from .comfyui_workflows import (
@@ -32,10 +32,10 @@ from .comfyui_workflows import (
     FPS,
     OUTPUT_NODE,
     align_h3_video_frames,
-    image_workflow,
-    video_workflow,
+    ComfyUIImageParams,
+    ComfyUIVideoParams,
 )
-from .config import Settings
+from .config import KlingImageModel, KlingVideoModel, KlingVideoResolution, Settings
 from .db import DemoDatabase
 from .decoration import (
     ACCESSORY_NAMES,
@@ -43,6 +43,7 @@ from .decoration import (
     BACKGROUNDS,
     PORTRAIT_IMAGE_SIZE,
     portrait_prompt,
+    render_saved_idle_prompt,
     styled_idle_prompt,
     styled_video_prompt,
 )
@@ -258,77 +259,6 @@ def save_uploaded_debug_image(content: bytes, target_dir: Path, stem: str) -> Pa
     return target
 
 
-class ComfyUIImageParams(BaseModel):
-    """ComfyUI 图片生成调试参数。"""
-
-    base_url: str = ""
-    prompt: str = Field(min_length=1, max_length=6000)
-    auto_prefix_prompt: bool = True
-    width: int = Field(default=2560, ge=128, le=4096)
-    height: int = Field(default=1440, ge=128, le=4096)
-    seed: int = Field(default=49, ge=0, le=2**63 - 1)
-    steps: int = Field(default=6, ge=1, le=100)
-    cfg: float = Field(default=1.0, ge=0.0, le=30.0)
-    sampler_name: str = Field(default="euler", min_length=1, max_length=120)
-    scheduler: str = Field(default="simple", min_length=1, max_length=120)
-    denoise: float = Field(default=1.0, ge=0.0, le=1.0)
-    unet_name: str = Field(default=DEFAULT_IMAGE_UNET, min_length=1, max_length=260)
-    weight_dtype: str = Field(default="default", min_length=1, max_length=64)
-    clip_name: str = Field(default=CLIP, min_length=1, max_length=260)
-    clip_type: str = Field(default="minimax", min_length=1, max_length=64)
-    clip_device: str = Field(default="default", min_length=1, max_length=64)
-    vae_name: str = Field(default=DEFAULT_IMAGE_VAE, min_length=1, max_length=260)
-    flatten_secondary_rgba: bool = True
-    custom_workflow: dict[str, Any] | None = None
-
-    @field_validator("width", "height")
-    @classmethod
-    def check_multiple_of_8(cls, value: int) -> int:
-        if value % 8 != 0:
-            raise ValueError("图片宽高必须是 8 的倍数（MiniMax H3 推荐 32 的倍数）")
-        return value
-
-
-class ComfyUIVideoParams(BaseModel):
-    """ComfyUI 视频生成调试参数。"""
-
-    base_url: str = ""
-    prompt: str = Field(min_length=1, max_length=6000)
-    wrap_timeline: bool = True
-    soundscape: str = Field(default="None.", max_length=300)
-    non_diegetic_music: str = Field(default="None.", max_length=300)
-    use_same_last_frame: bool = True
-    sample_width: int = Field(default=DEFAULT_VIDEO_SAMPLE_SIZE[0], ge=128, le=4096)
-    sample_height: int = Field(default=DEFAULT_VIDEO_SAMPLE_SIZE[1], ge=128, le=4096)
-    output_width: int = Field(default=1920, ge=128, le=4096)
-    output_height: int = Field(default=1080, ge=128, le=4096)
-    fps: int = Field(default=FPS, ge=1, le=60)
-    duration_seconds: float = Field(default=4.0, ge=0.5, le=20.0)
-    model_frames: int | None = Field(default=None, ge=5, le=512)
-    seed: int = Field(default=49, ge=0, le=2**63 - 1)
-    sampler_name: str = Field(default="lcm", min_length=1, max_length=120)
-    sigmas: str = Field(default=DEFAULT_VIDEO_SIGMAS, min_length=1, max_length=500)
-    upscale_method: str = Field(default="bicubic", min_length=1, max_length=64)
-    crop: str = Field(default="center", min_length=1, max_length=64)
-    resample_strategy: str = Field(default="uniform", min_length=1, max_length=64)
-    unet_name: str = Field(default=DEFAULT_VIDEO_UNET, min_length=1, max_length=260)
-    weight_dtype: str = Field(default="default", min_length=1, max_length=64)
-    lora_name: str = Field(default=DEFAULT_VIDEO_LORA, max_length=260)
-    lora_strength: float = Field(default=1.0, ge=-5.0, le=5.0)
-    clip_name: str = Field(default=CLIP, min_length=1, max_length=260)
-    clip_type: str = Field(default="minimax", min_length=1, max_length=64)
-    clip_device: str = Field(default="default", min_length=1, max_length=64)
-    vae_name: str = Field(default=DEFAULT_VIDEO_VAE, min_length=1, max_length=260)
-    custom_workflow: dict[str, Any] | None = None
-
-    @field_validator("sample_width", "sample_height", "output_width", "output_height")
-    @classmethod
-    def check_even_dimensions(cls, value: int) -> int:
-        if value % 2 != 0:
-            raise ValueError("视频采样和输出宽高必须是偶数")
-        return value
-
-
 class KlingImageParams(BaseModel):
     """可灵图片生成调试参数。"""
 
@@ -447,17 +377,86 @@ class PresetPromptRequest(BaseModel):
     model_name: str | None = None
     last_frame_mode: Literal["same", "custom", "none"] = "same"
     source_prompt: str | None = Field(default=None, min_length=1, max_length=26_000)
+    use_saved: bool = True  # 模型切换仅重组调试提示词时使用原模板。
 
     @model_validator(mode="after")
     def check_desktop_preset(self) -> "PresetPromptRequest":
         """校验桌宠预设的媒体类型及壁纸物种，返回当前请求。"""
-        if self.preset.startswith("desktop-"):
-            expected = "image" if self.preset in DESKTOP_IMAGE_PRESETS else "video"
-            if self.media_type != expected:
-                raise ValueError("桌宠图像预设请选择图片生成，动作预设请选择视频生成")
-        elif self.species == "bird":
+        image_presets = {"portrait", "idle", *DESKTOP_IMAGE_PRESETS}
+        if self.media_type != ("image" if self.preset in image_presets else "video"):
+            raise ValueError("预设用途与媒体类型不匹配")
+        if not self.preset.startswith("desktop-") and self.species == "bird":
             raise ValueError("鸟类预设仅用于桌宠调试")
         return self
+
+
+class SaveGenerationPresetRequest(PresetPromptRequest):
+    """保存指定供应商、物种和用途的正式生成参数。"""
+
+    params: dict[str, Any]  # 与调试提交共用参数模型和校验规则。
+
+    def production_params(self) -> dict:
+        """校验正式流程可用的生成参数，返回可持久化且不含调试素材的字典。"""
+        is_image = self.media_type == "image"
+        if self.provider == "comfyui":
+            model = ComfyUIImageParams if is_image else ComfyUIVideoParams
+            params = model.model_validate(self.params)
+            if params.custom_workflow:
+                raise ValueError("保存正式参数前请清空自定义 Workflow JSON")
+            if isinstance(params, ComfyUIVideoParams):
+                if not params.use_same_last_frame:
+                    raise ValueError("正式生成需首尾帧使用同一张图")
+                if params.model_frames is not None and align_h3_video_frames(params.model_frames) != params.model_frames:
+                    raise ValueError("模型帧数必须符合 17k+5，可留空自动对齐")
+            stored = params.model_dump(exclude={"base_url", "custom_workflow"})
+        elif is_image:
+            params = KlingImageParams.model_validate(self.params)
+            if params.model_name not in get_args(KlingImageModel):
+                raise ValueError("请选择正式生成支持的可灵生图模型")
+            if params.extra_payload:
+                raise ValueError("保存正式参数前请清空附加请求参数 JSON")
+            if params.n != 1 or params.result_type != "single":
+                raise ValueError("正式生成图片需使用单图模式，生成数量为 1")
+            stored = params.model_dump(exclude={"extra_payload"})
+        else:
+            params = KlingVideoParams.model_validate(self.params)
+            if params.model not in get_args(KlingVideoModel) or params.resolution not in get_args(KlingVideoResolution):
+                raise ValueError("请选择正式生成支持的可灵视频模型和分辨率")
+            if params.last_frame_mode != "same":
+                raise ValueError("正式生成需首尾帧使用同一张图")
+            if params.extra_settings:
+                raise ValueError("保存正式参数前请清空附加视频设置 JSON")
+            stored = params.model_dump(exclude={"extra_settings"})
+
+        prompt = params.prompt.strip()
+        if not prompt:
+            raise ValueError("提示词不能为空")
+        if is_image:
+            if self.preset == "idle":
+                try:
+                    validate_image_reference_prompt(prompt, has_secondary=False)
+                except ProviderError as exc:
+                    raise ValueError("请用无配饰预设保存待机图提示词。正式生成会按用户的装扮选择添加配饰。") from exc
+            validate_debug_prompt(params, has_secondary=False, run_id="preset")
+        stored["prompt"] = prompt
+        if self.preset == "idle":
+            color = f"{BACKGROUNDS[self.background]}（{BACKGROUND_NAMES[self.background]}）"
+            stored["prompt"] = prompt.replace(color, "{{BACKGROUND}}")
+            stored["background"] = self.background
+            if isinstance(params, KlingImageParams):
+                refs = KLING_IMAGE_4_REFS if params.model_name == "kling-4.0" else KLING_IMAGE_REFS
+                for accessory in ACCESSORY_NAMES:
+                    styled = render_saved_idle_prompt(
+                        prompt, self.background, accessory, image_refs=refs, apply_decoration=True,
+                    )
+                    validate_debug_prompt(params.model_copy(update={"prompt": styled}),
+                                          has_secondary=accessory != "none", run_id="preset")
+        elif isinstance(params, KlingVideoParams):
+            validate_debug_prompt(params, has_secondary=False, run_id="preset")
+            if not self.preset.startswith("desktop-"):
+                styled = params.model_copy(update={"prompt": styled_video_prompt(prompt)})
+                validate_debug_prompt(styled, has_secondary=False, run_id="preset")
+        return stored
 
 
 def _build_desktop_preset(req: PresetPromptRequest) -> dict[str, Any]:
@@ -1103,60 +1102,14 @@ class DebugRunner:
                 placeholder_map["{{SECONDARY_IMAGE}}"] = primary_ref
             graph = _replace_placeholders(copy.deepcopy(params.custom_workflow), placeholder_map)
         elif isinstance(params, ComfyUIImageParams):
-            graph = image_workflow(
-                primary_ref,
-                params.prompt,
-                (params.width, params.height),
-                params.seed,
-                prefix,
-                accessory_reference=secondary_ref,
-                unet_name=params.unet_name,
-                weight_dtype=params.weight_dtype,
-                clip_name=params.clip_name,
-                clip_type=params.clip_type,
-                clip_device=params.clip_device,
-                vae_name=params.vae_name,
-                steps=params.steps,
-                cfg=params.cfg,
-                sampler_name=params.sampler_name,
-                scheduler=params.scheduler,
-                denoise=params.denoise,
-                auto_prefix_prompt=params.auto_prefix_prompt,
-            )
+            graph = params.build_workflow(primary_ref, prefix, secondary_reference=secondary_ref)
         else:
             last_ref = None
             if not params.use_same_last_frame:
                 if secondary_ref is None:
                     raise ValueError("已取消「首尾共用同一参考图」，请上传或选择尾帧参考图")
                 last_ref = secondary_ref
-            graph = video_workflow(
-                primary_ref,
-                params.prompt,
-                (params.output_width, params.output_height),
-                params.seed,
-                prefix,
-                last_frame_reference=last_ref,
-                sample_size=(params.sample_width, params.sample_height),
-                fps=params.fps,
-                duration_seconds=params.duration_seconds,
-                model_frames=params.model_frames,
-                unet_name=params.unet_name,
-                weight_dtype=params.weight_dtype,
-                lora_name=params.lora_name.strip() or None,
-                lora_strength=params.lora_strength,
-                clip_name=params.clip_name,
-                clip_type=params.clip_type,
-                clip_device=params.clip_device,
-                vae_name=params.vae_name,
-                sampler_name=params.sampler_name,
-                sigmas=params.sigmas,
-                upscale_method=params.upscale_method,
-                crop=params.crop,
-                resample_strategy=params.resample_strategy,
-                wrap_timeline=params.wrap_timeline,
-                soundscape=params.soundscape,
-                non_diegetic_music=params.non_diegetic_music,
-            )
+            graph = params.build_workflow(primary_ref, prefix, last_frame_reference=last_ref)
 
         task_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"pet-wallpaper-debug/{run_id}"))
         self.db.update_debug_run(

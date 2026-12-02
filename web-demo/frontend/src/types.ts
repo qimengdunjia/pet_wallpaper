@@ -231,6 +231,8 @@ export interface DebugSampleSource {
 }
 
 export interface DebugMeta {
+  production_providers?: Record<DebugScene, DebugProvider | "mock">;
+  saved_presets?: Array<[DebugProvider, DesktopPetSpecies, DebugPreset]>; // 已写入数据库的正式生成设置。
   comfyui: {
     default_base_url: string;
     endpoints: string[];
@@ -349,4 +351,6 @@ export interface PresetPromptResponse {
   recommended_params: Record<string, unknown>;
   secondary_source: string | null;
   preset_label: string;
+  saved?: boolean;
+  background?: DecorationBackground; // 已保存待机图的预览背景。
 }

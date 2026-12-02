@@ -150,10 +150,13 @@ class GenerationWorker:
                 if portrait_only:
                     idle_meta = await asyncio.to_thread(inspect_image, idle_path)
                     generation = job.get("generation_config") or {}
-                    if mode == "comfyui" and generation and (
-                        idle_meta["width"], idle_meta["height"]
-                    ) != PORTRAIT_IMAGE_SIZE:
-                        raise AssetValidationError("ComfyUI 正面照分辨率与任务设置不一致")
+                    if mode == "comfyui" and generation:
+                        preset = generation.get("presets", {}).get("portrait", {})
+                        portrait_size = (
+                            preset.get("width", PORTRAIT_IMAGE_SIZE[0]), preset.get("height", PORTRAIT_IMAGE_SIZE[1]),
+                        )
+                        if (idle_meta["width"], idle_meta["height"]) != portrait_size:
+                            raise AssetValidationError("ComfyUI 正面照分辨率与任务设置不一致")
                     portrait = work_dir / "portrait.png"
                     await asyncio.to_thread(prepare_portrait, idle_path, portrait)
                     self.db.finish_portrait(job_id, self._rel_path(portrait))
@@ -166,13 +169,20 @@ class GenerationWorker:
                     raise AssetValidationError("装扮任务缺少待机视频")
                 generation = job.get("generation_config") or {}
                 if mode == "comfyui" and generation:
-                    if (idle_meta["width"], idle_meta["height"]) != (generation["image_width"], generation["image_height"]):
+                    presets = generation.get("presets", {})
+                    idle_settings = presets.get("idle", {})
+                    idle_size = (idle_settings.get("width", generation["image_width"]),
+                                 idle_settings.get("height", generation["image_height"]))
+                    if (idle_meta["width"], idle_meta["height"]) != idle_size:
                         raise AssetValidationError("ComfyUI 待机图分辨率与任务设置不一致")
-                    video_size = (generation["video_width"], generation["video_height"])
-                    if "idle-video" not in actions_meta or any(
-                        (meta["width"], meta["height"]) != video_size for meta in actions_meta.values()
-                    ):
-                        raise AssetValidationError("ComfyUI 缺少待机视频或视频分辨率与任务设置不一致")
+                    if "idle-video" not in actions_meta:
+                        raise AssetValidationError("ComfyUI 缺少待机视频")
+                    for slot, meta in actions_meta.items():
+                        video_settings = presets.get(slot, {})
+                        video_size = (video_settings.get("output_width", generation["video_width"]),
+                                      video_settings.get("output_height", generation["video_height"]))
+                        if (meta["width"], meta["height"]) != video_size:
+                            raise AssetValidationError(f"ComfyUI 视频 {slot} 分辨率与任务设置不一致")
                 # 统一记录相对于 data_dir 的安全路径
                 idle_rel = self._rel_path(idle_path)
                 for slot, video_path in action_paths.items():

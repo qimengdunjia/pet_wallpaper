@@ -106,6 +106,14 @@ CREATE TABLE IF NOT EXISTS debug_runs (
 
 CREATE INDEX IF NOT EXISTS idx_debug_runs_session ON debug_runs(session_id, created_at DESC);
 
+CREATE TABLE IF NOT EXISTS generation_presets (
+    provider TEXT NOT NULL,
+    species TEXT NOT NULL,
+    preset TEXT NOT NULL,
+    params_json TEXT NOT NULL,
+    PRIMARY KEY (provider, species, preset)
+);
+
 CREATE TABLE IF NOT EXISTS desktop_jobs (
     session_id TEXT NOT NULL,
     pet_id TEXT NOT NULL,
@@ -113,6 +121,7 @@ CREATE TABLE IF NOT EXISTS desktop_jobs (
     request_key TEXT NOT NULL,
     species TEXT NOT NULL,
     provider TEXT NOT NULL CHECK (provider IN ('comfyui', 'kling')),
+    generation_presets_json TEXT NOT NULL DEFAULT '{}',
     status TEXT NOT NULL DEFAULT 'queued' CHECK (status IN ('queued', 'running', 'ready', 'failed')),
     completed_steps INTEGER NOT NULL DEFAULT 0,
     published_id TEXT,
@@ -231,6 +240,32 @@ class DemoDatabase:
             ):
                 if name not in job_columns:
                     self._conn.execute(f"ALTER TABLE generation_jobs ADD COLUMN {name} {definition}")
+            desktop_columns = {row["name"] for row in self._conn.execute("PRAGMA table_info(desktop_jobs)")}
+            if "generation_presets_json" not in desktop_columns:
+                self._conn.execute("ALTER TABLE desktop_jobs ADD COLUMN generation_presets_json TEXT NOT NULL DEFAULT '{}'")
+
+    def list_generation_presets(self) -> list[tuple[str, str, str]]:
+        """返回已保存的供应商、物种和预设用途，供调试台标记。"""
+        with self._lock:
+            return [tuple(row) for row in self._conn.execute("SELECT provider, species, preset FROM generation_presets")]
+
+    def get_generation_presets(self, provider: str, species: str) -> dict:
+        """一次读取指定供应商和物种的所有已保存参数，返回按用途索引的快照。"""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT preset, params_json FROM generation_presets WHERE provider = ? AND species = ?",
+                (provider, species),
+            ).fetchall()
+        return {row["preset"]: json.loads(row["params_json"]) for row in rows}
+
+    def save_generation_preset(self, provider: str, species: str, preset: str, params: dict) -> None:
+        """为指定供应商、物种和用途原子保存已校验的参数，无返回值。"""
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT INTO generation_presets VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(provider, species, preset) DO UPDATE SET params_json = excluded.params_json",
+                (provider, species, preset, json.dumps(params, ensure_ascii=False)),
+            )
 
     def close(self) -> None:
         with self._lock:
@@ -666,19 +701,22 @@ class DemoDatabase:
 
     def submit_desktop_job(
         self, session_id: str, pet_id: str, job_id: str, request_key: str, species: str, provider: str,
+        generation_presets: dict | None = None,
     ) -> dict:
         """为会话和宠物创建生成任务，重复提交返回原任务，保留上次发布的版本。"""
         with self._lock, self._conn:
             self._conn.execute(
                 """
-                INSERT INTO desktop_jobs (session_id, pet_id, id, request_key, species, provider)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO desktop_jobs (session_id, pet_id, id, request_key, species, provider, generation_presets_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT (session_id, pet_id) DO UPDATE SET
                     id = excluded.id, request_key = excluded.request_key, species = excluded.species,
-                    provider = excluded.provider, status = 'queued', completed_steps = 0, error_message = NULL
+                    provider = excluded.provider, generation_presets_json = excluded.generation_presets_json,
+                    status = 'queued', completed_steps = 0, error_message = NULL
                 WHERE desktop_jobs.status IN ('ready', 'failed') AND desktop_jobs.request_key <> excluded.request_key
                 """,
-                (session_id, pet_id, job_id, request_key, species, provider),
+                (session_id, pet_id, job_id, request_key, species, provider,
+                 json.dumps(generation_presets or {}, ensure_ascii=False)),
             )
             row = self._conn.execute(
                 "SELECT * FROM desktop_jobs WHERE session_id = ? AND pet_id = ?", (session_id, pet_id),

@@ -33,13 +33,17 @@ from .debug_runner import (
     KlingImageParams,
     KlingVideoParams,
     PresetPromptRequest,
+    SaveGenerationPresetRequest,
     build_debug_meta,
     build_preset_prompt,
     save_uploaded_debug_image,
     validate_debug_prompt,
     validate_http_endpoint,
 )
-from .decoration import BACKGROUNDS, THUMBNAILS, Accessory, Background, Decoration, compose_decoration, styled_video_prompt
+from .decoration import (
+    BACKGROUNDS, THUMBNAILS, Accessory, Background, Decoration,
+    compose_decoration, render_saved_idle_prompt, styled_video_prompt,
+)
 from .desktop_pet import (
     DESKTOP_IMAGES, DESKTOP_PRESETS, DESKTOP_STEPS, DESKTOP_VIDEOS,
     DesktopPetGenerator, DesktopPetPhotoError, DesktopPetRecognizer,
@@ -442,13 +446,49 @@ def create_app(
     def get_debug_meta(authorization: str = Header(default="")):
         """返回 ComfyUI 与可灵的默认模型、参数、预置提示词及参考图列表。"""
         require_settings_token(authorization)
-        return build_debug_meta(config, default_generation)
+        return {
+            **build_debug_meta(config, default_generation),
+            "production_providers": {"wallpaper": config.provider, "desktop": desktop_generator.provider},
+            "saved_presets": db.list_generation_presets(),
+        }
 
     @app.post("/api/debug/preset-prompt")
-    def generate_debug_preset_prompt(body: PresetPromptRequest, authorization: str = Header(default="")):
+    def generate_debug_preset_prompt(
+        body: PresetPromptRequest, authorization: str = Header(default=""),
+    ):
         """按请求中的壁纸或桌宠预设生成提示词与推荐参数。"""
         require_settings_token(authorization)
-        return build_preset_prompt(body, default_generation)
+        saved = db.get_generation_presets(body.provider, body.species).get(body.preset) if body.use_saved else None
+        if not saved:
+            return build_preset_prompt(body, default_generation)
+        background = saved.get("background")
+        prompt = saved["prompt"]
+        if background:
+            body = body.model_copy(update={"background": background, "accessory": "none"})
+            prompt = render_saved_idle_prompt(prompt, background)
+        result = build_preset_prompt(body, default_generation)
+        result.update(
+            prompt=prompt,
+            source_prompt=prompt,
+            recommended_params={key: val for key, val in saved.items() if key not in {"prompt", "background"}},
+            saved=True,
+        )
+        if background:
+            result["background"] = background
+        return result
+
+    @app.put("/api/debug/generation-preset")
+    def save_debug_generation_preset(body: SaveGenerationPresetRequest, authorization: str = Header(default="")):
+        """校验并保存调试台参数，新建正式任务时按供应商、物种和用途读取。"""
+        require_settings_token(authorization)
+        try:
+            params = body.production_params()
+        except ValidationError as exc:
+            raise HTTPException(422, exc.errors()[0]["msg"]) from exc
+        except (ValueError, ProviderError) as exc:
+            raise HTTPException(422, str(exc)) from exc
+        db.save_generation_preset(body.provider, body.species, body.preset, params)
+        return {"saved": True}
 
     @app.get("/api/debug/comfyui/info")
     async def get_debug_comfyui_info(base_url: str = "", authorization: str = Header(default="")):
@@ -887,13 +927,16 @@ def create_app(
             generation_config = retry_job["generation_config"]
         elif mode != "mock":
             # 保存生成参数快照，供装扮确认、查询恢复及失败重试复用。
+            stored = db.get_generation_presets(mode, pet["species"])
+            presets = {key: stored[key] for key in ("portrait", "idle", "idle-video", "left", "center", "right") if key in stored}
             generation_config = {
                 "prompts": selected["prompts"][pet["species"]],
+                "presets": presets,
                 **{key: selected[key] for key in ("image_width", "image_height", "video_width", "video_height")},
             }
             if mode == "comfyui":
                 generation_config["comfyui_base_url"] = config.comfyui_base_url
-                if not require_decoration:
+                if not require_decoration and "idle" not in presets:
                     try:
                         validate_image_reference_prompt(generation_config["prompts"]["image"], has_secondary=False)
                     except ProviderError as exc:
@@ -908,9 +951,11 @@ def create_app(
                 # 在任何可灵步骤提交前校验正式链路可能使用的自定义提示词。
                 try:
                     prompts = generation_config["prompts"]
-                    if not require_decoration:
+                    if not require_decoration and "idle" not in presets:
                         format_kling_image_prompt(prompts["image"], model_name=config.kling_image_model)
                     for slot in ("idle", "left", "center", "right"):
+                        if ("idle-video" if slot == "idle" else slot) in presets:
+                            continue
                         prompt = styled_video_prompt(prompts[slot]) if require_decoration else prompts[slot]
                         format_kling_video_prompt(prompt, model=config.kling_video_model)
                 except ProviderError as exc:

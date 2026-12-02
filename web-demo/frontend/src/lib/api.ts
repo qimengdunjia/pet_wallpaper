@@ -254,21 +254,37 @@ export function fetchDebugMeta(token: string): Promise<DebugMeta> {
 /** 请求对应供应商、媒体类型和物种的壁纸或桌宠预设提示词。 */
 export function fetchDebugPresetPrompt(
   token: string,
-  input: {
-    provider: DebugProvider;
-    media_type: DebugMediaType;
-    preset: DebugPreset;
-    species: DesktopPetSpecies;
+  input: GenerationPresetTarget & {
     background?: DecorationBackground;
     accessory?: DecorationAccessory;
     include_decoration_constraint?: boolean;
     model_name?: string;
     last_frame_mode?: "same" | "custom" | "none";
     source_prompt?: string;
+    use_saved?: boolean;
   },
 ): Promise<PresetPromptResponse> {
   return requestJson<PresetPromptResponse>("/api/debug/preset-prompt", {
     method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+    body: JSON.stringify(input),
+  });
+}
+
+type GenerationPresetTarget = {
+  provider: DebugProvider;
+  media_type: DebugMediaType;
+  preset: DebugPreset;
+  species: DesktopPetSpecies;
+};
+
+/** 将当前模型参数写入指定正式生成预设，返回服务端保存结果。 */
+export function saveDebugGenerationPreset(
+  token: string,
+  input: GenerationPresetTarget & { background: DecorationBackground; params: Record<string, unknown> },
+): Promise<{ saved: boolean }> {
+  return requestJson("/api/debug/generation-preset", {
+    method: "PUT",
     headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
     body: JSON.stringify(input),
   });

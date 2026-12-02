@@ -24,6 +24,7 @@ from .decoration import (
     Decoration,
     compose_decoration,
     portrait_prompt,
+    render_saved_idle_prompt,
     styled_idle_prompt,
     styled_video_prompt,
 )
@@ -550,11 +551,13 @@ class KlingGenerationProvider(BaseGenerationProvider):
         self, photo_path: Path, external_id: str, prompt: str, *,
         before_submit: BeforeSubmitFn, accessory_path: Path | None = None,
         aspect_ratio: str = "16:9", model_name: str = "kling-v3-omni",
+        resolution: str = "2k", auto_format_prompt: bool = True, flatten_secondary_rgba: bool = True,
     ) -> str:
-        prompt = format_kling_image_prompt(prompt, has_accessory=bool(accessory_path), model_name=model_name)
+        if auto_format_prompt:
+            prompt = format_kling_image_prompt(prompt, has_accessory=bool(accessory_path), model_name=model_name)
         primary_b64 = await asyncio.to_thread(_encode_kling_image, photo_path)
         secondary_b64 = (
-            await asyncio.to_thread(_encode_kling_image, accessory_path, flatten_rgba=True)
+            await asyncio.to_thread(_encode_kling_image, accessory_path, flatten_rgba=flatten_secondary_rgba)
             if accessory_path
             else None
         )
@@ -563,7 +566,7 @@ class KlingGenerationProvider(BaseGenerationProvider):
             prompt=prompt,
             primary_b64=primary_b64,
             secondary_b64=secondary_b64,
-            resolution="2k",
+            resolution=resolution,
             aspect_ratio=aspect_ratio,
             n=1,
             result_type="single",
@@ -596,8 +599,10 @@ class KlingGenerationProvider(BaseGenerationProvider):
     async def _submit_action_video(
         self, idle_path: Path, prompt: str, *,
         model: str, duration: int, resolution: str, before_submit: BeforeSubmitFn,
+        auto_format_prompt: bool = True, multi_shot: bool = False,
     ) -> str:
-        prompt = format_kling_video_prompt(prompt, model=model)
+        if auto_format_prompt:
+            prompt = format_kling_video_prompt(prompt, model=model)
         encoded = await asyncio.to_thread(_encode_kling_image, idle_path)
         # 严格复用同一张待机图作为首帧与尾帧
         first_frame = {"type": "first_frame", "url": encoded}
@@ -607,7 +612,7 @@ class KlingGenerationProvider(BaseGenerationProvider):
             first_frame["id"] = "start"
             last_frame["id"] = "end"
         else:
-            settings["multi_shot"] = False
+            settings["multi_shot"] = multi_shot
         contents = [{"type": "prompt", "text": prompt}, first_frame, last_frame]
         await before_submit()
         result = await self._request("POST", f"/image-to-video/{model}", json={"contents": contents, "settings": settings})
@@ -703,6 +708,7 @@ class KlingGenerationProvider(BaseGenerationProvider):
         species = pet["species"]
         defaults = default_generation_settings("kling")
         config = job.get("generation_config") or defaults
+        presets = config.get("presets", {})
         saved_prompts = config.get("prompts") or {}
         saved_prompts = saved_prompts.get(species, saved_prompts)
         prompts = {key: saved_prompts.get(key) or value for key, value in defaults["prompts"][species].items()}
@@ -748,7 +754,8 @@ class KlingGenerationProvider(BaseGenerationProvider):
                 idle_path = candidate
 
         # 模型字段加入快照之前，正式生图任务一律使用 Omni 协议。
-        image_model = config.get("kling_image_model", "kling-v3-omni")
+        image_settings = presets.get(image_stage, {})
+        image_model = image_settings.get("model_name", config.get("kling_image_model", "kling-v3-omni"))
         image_refs = KLING_IMAGE_4_REFS if image_model == "kling-4.0" else KLING_IMAGE_REFS
         if idle_path is None:
             await advance(image_stage, 20)
@@ -757,21 +764,29 @@ class KlingGenerationProvider(BaseGenerationProvider):
                 if image_record.get("state") == "submitting":
                     name = "正面照" if portrait_only else "待机图"
                     raise ProviderError(f"{name}提交时服务中断，请先在可灵控制台确认后再重新发起")
-                prompt = prompts["image"]
+                prompt = image_settings.get("prompt", prompts["image"])
                 accessory_path = None
                 if portrait_only:
-                    prompt = portrait_prompt(prompt, species, image_ref=image_refs[0])
-                elif decoration:
-                    prompt = styled_idle_prompt(prompt, decoration, species, image_refs=image_refs)
-                    if decoration["accessory"] != "none":
+                    if not image_settings:
+                        prompt = portrait_prompt(prompt, species, image_ref=image_refs[0])
+                else:
+                    if image_settings:
+                        choices = decoration or {"background": image_settings["background"], "accessory": "none"}
+                        prompt = render_saved_idle_prompt(prompt, **choices, image_refs=image_refs, apply_decoration=bool(decoration))
+                    elif decoration:
+                        prompt = styled_idle_prompt(prompt, decoration, species, image_refs=image_refs)
+                    if decoration and decoration["accessory"] != "none":
                         accessory_path = self.settings.assets_dir / "decoration" / f"{decoration['accessory']}.webp"
                 external_id = f"{job['id']}-{image_stage}"
                 provider_id = await self._submit_idle(
                     Path(job["photo_path"]), external_id, prompt,
                     before_submit=partial(save_record, image_stage, state="submitting", external_id=external_id),
                     accessory_path=accessory_path,
-                    aspect_ratio="1:1" if portrait_only else "16:9",
+                    aspect_ratio=image_settings.get("aspect_ratio", "1:1" if portrait_only else "16:9"),
                     model_name=image_model,
+                    resolution=image_settings.get("resolution", "2k"),
+                    auto_format_prompt=image_settings.get("auto_format_prompt", True),
+                    flatten_secondary_rgba=image_settings.get("flatten_secondary_rgba", True),
                 )
                 await save_submission(image_stage, provider_id)
 
@@ -800,11 +815,14 @@ class KlingGenerationProvider(BaseGenerationProvider):
                 await advance(stage, progress)
                 provider_id = record.get("provider_id")
                 if not provider_id:
-                    prompt = prompts[prompt_key]
+                    saved = presets.get(stage, {})
+                    prompt = saved.get("prompt", prompts[prompt_key])
                     if decoration:
                         prompt = styled_video_prompt(prompt)
                     provider_id = await self._submit_action_video(
-                        idle_path, prompt, model=model, resolution=resolution, duration=duration,
+                        idle_path, prompt, model=saved.get("model", model),
+                        resolution=saved.get("resolution", resolution), duration=saved.get("duration", duration),
+                        auto_format_prompt=saved.get("auto_format_prompt", True), multi_shot=saved.get("multi_shot", False),
                         before_submit=partial(
                             save_record, stage, state="submitting", external_id=f"{job['id']}-{stage}",
                         ),
