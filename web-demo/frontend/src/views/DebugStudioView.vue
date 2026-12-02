@@ -619,8 +619,11 @@ async function applyPreset(silent = false) {
       if (typeof rec.sample_height === "number") comfyVideo.value.sample_height = rec.sample_height;
       if (typeof rec.output_width === "number") comfyVideo.value.output_width = rec.output_width;
       if (typeof rec.output_height === "number") comfyVideo.value.output_height = rec.output_height;
+      if (typeof rec.duration_seconds === "number") comfyVideo.value.duration_seconds = rec.duration_seconds;
     } else if (baseRequest.provider === "kling" && baseRequest.media_type === "image") {
       if (typeof rec.aspect_ratio === "string") klingImage.value.aspect_ratio = rec.aspect_ratio;
+    } else if (baseRequest.provider === "kling" && baseRequest.media_type === "video") {
+      if (typeof rec.duration === "number") klingVideo.value.duration = rec.duration;
     }
 
     if (baseRequest.media_type === "image") {
@@ -1781,7 +1784,15 @@ onBeforeUnmount(() => {
                 </label>
                 <label class="field-item">
                   <span>时长 (秒)</span>
-                  <input v-model.number="comfyVideo.duration_seconds" class="input-field compact-input" type="number" min="0.5" max="20" step="0.5" />
+                  <input
+                    v-model.number="comfyVideo.duration_seconds"
+                    class="input-field compact-input"
+                    type="number"
+                    min="0.5"
+                    max="20"
+                    step="0.5"
+                    data-testid="comfy-vid-duration"
+                  />
                 </label>
                 <label class="field-item">
                   <span>FPS</span>

@@ -423,6 +423,64 @@ describe("DebugStudioView", () => {
     }
   });
 
+  it("桌宠场景套用拖动视频预设时自动同步 3 秒推荐时长，切回其他槽位恢复 4 秒", async () => {
+    systemState.settingsToken = "tok-desktop";
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/api/debug/meta") return new Response(JSON.stringify(mockMeta), { status: 200 });
+      if (url === "/api/debug/runs") return new Response(JSON.stringify({ runs: [] }), { status: 200 });
+      if (url.startsWith("/api/debug/comfyui/info")) return new Response(JSON.stringify({ online: false }), { status: 200 });
+      if (url === "/api/debug/preset-prompt") {
+        const body = JSON.parse(String(init?.body || "{}"));
+        const isDrag = body.preset === "desktop-drag";
+        const duration = isDrag ? 3 : 4;
+        return new Response(
+          JSON.stringify({
+            prompt: `${body.provider}:${body.preset}:${duration}s`,
+            source_prompt: `${body.preset}:${duration}s`,
+            recommended_params:
+              body.provider === "comfyui"
+                ? { sample_width: 384, sample_height: 384, output_width: 384, output_height: 384, duration_seconds: duration }
+                : { duration },
+            secondary_source: null,
+            preset_label: isDrag ? "桌宠 · 拖动宠物 · 猫咪" : "桌宠 · 音乐播放 · 猫咪",
+          }),
+          { status: 200 },
+        );
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const wrapper = mount(DebugStudioView);
+    try {
+      await flushPromises();
+      await wrapper.find('[data-testid="debug-scene-desktop"]').trigger("click");
+      await wrapper.find('[data-testid="debug-media-video"]').trigger("click");
+      await flushPromises();
+
+      // 默认音乐播放为 4s，切到拖动宠物后变为 3s，再切回音乐播放恢复 4s
+      expect((wrapper.get('[data-testid="comfy-vid-duration"]').element as HTMLInputElement).value).toBe("4");
+      await wrapper.get('[data-testid="preset-desktop-drag"]').trigger("click");
+      await flushPromises();
+      expect((wrapper.get('[data-testid="comfy-vid-duration"]').element as HTMLInputElement).value).toBe("3");
+      await wrapper.get('[data-testid="preset-desktop-music"]').trigger("click");
+      await flushPromises();
+      expect((wrapper.get('[data-testid="comfy-vid-duration"]').element as HTMLInputElement).value).toBe("4");
+
+      // 可灵分支同样自动同步 3s / 4s
+      await wrapper.get('[data-testid="debug-provider-kling"]').trigger("click");
+      await flushPromises();
+      expect((wrapper.get('[data-testid="kling-vid-duration"]').element as HTMLInputElement).value).toBe("4");
+      await wrapper.get('[data-testid="preset-desktop-drag"]').trigger("click");
+      await flushPromises();
+      expect((wrapper.get('[data-testid="kling-vid-duration"]').element as HTMLInputElement).value).toBe("3");
+    } finally {
+      wrapper.unmount();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("点击底栏设置按钮直接进入生成调试台", async () => {
     setRoute("home", { syncHash: false });
     const dock = mount(CarBottomDock);

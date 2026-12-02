@@ -112,6 +112,11 @@ def test_desktop_pet_resumes_generation_and_publishes_only_complete_model_bundle
         music_graph = list(graphs.values())[3]
         assert "已保存的音乐动作" in music_graph["conditioning"]["inputs"]["prompt"]
         assert music_graph["video"]["inputs"]["fps"] == 18
+        drag_graph = list(graphs.values())[5]
+        assert drag_graph["resample"]["inputs"]["num_frames"] == 72
+        assert drag_graph["conditioning"]["inputs"]["length"] == 73
+        click_graph = list(graphs.values())[4]
+        assert click_graph["resample"]["inputs"]["num_frames"] == 96
         for graph in graphs.values():
             if graph[OUTPUT_NODE]["class_type"] == "SaveVideo":
                 assert (graph["conditioning"]["inputs"]["width"], graph["conditioning"]["inputs"]["height"]) == (384, 384)

@@ -167,7 +167,7 @@ def test_debug_endpoints_require_settings_token_and_return_meta_and_presets(tmp_
         assert "全程沿用首尾帧的背景颜色" in vid_with["prompt"]
         assert "全程沿用首尾帧的背景颜色" not in vid_without["prompt"]
 
-        # 拖动图和拖动视频沿用悬空姿势，Kling 保留首尾帧引用。
+        # 拖动图和拖动视频沿用动态悬空姿势与 3 秒连续循环，Kling 保留首尾帧引用。
         for provider in ("comfyui", "kling"):
             drag_pose = client.post("/api/debug/preset-prompt", headers=headers, json={
                 "provider": provider, "media_type": "image", "preset": "desktop-drag-pose", "species": "dog",
@@ -175,13 +175,19 @@ def test_debug_endpoints_require_settings_token_and_return_meta_and_presets(tmp_
             })
             assert drag_pose.status_code == 200
             assert "身体悬空" in drag_pose.json()["prompt"]
+            assert "动态瞬间" in drag_pose.json()["prompt"]
             drag_motion = client.post("/api/debug/preset-prompt", headers=headers, json={
                 "provider": provider, "media_type": "video", "preset": "desktop-drag", "species": "dog",
                 "model_name": "kling-4.0",
             })
             assert drag_motion.status_code == 200
             assert "同一张拖动姿势图" in drag_motion.json()["prompt"]
-            assert "回到首帧的悬空姿势" in drag_motion.json()["prompt"]
+            assert "总时长 3 秒" in drag_motion.json()["prompt"]
+            assert "回到首帧的悬空动态姿势" in drag_motion.json()["prompt"]
+            if provider == "comfyui":
+                assert drag_motion.json()["recommended_params"]["duration_seconds"] == 3.0
+            else:
+                assert drag_motion.json()["recommended_params"]["duration"] == 3
             params = {"prompt": drag_motion.json()["prompt"], "use_same_last_frame": False, "last_frame_mode": "none"}
             rejected = client.post("/api/debug/runs", headers=headers, data={
                 "provider": provider, "media_type": "video", "scene": "desktop", "preset": "desktop-drag",
@@ -936,18 +942,22 @@ def test_kling_image_4_0_single_and_series_debug(tmp_path: Path):
 @pytest.mark.parametrize("species", ["cat", "dog", "bird"])
 @pytest.mark.parametrize("preset", ["desktop-idle-video", "desktop-music", "desktop-click", "desktop-drag"])
 def test_desktop_video_presets_use_384_and_reuse_comfyui_prompt_for_kling(species: str, preset: str):
-    """验证桌宠全部动作预设统一使用 384x384 分辨率，且可灵直接复用 ComfyUI 提示词并完成格式转换。"""
+    """验证桌宠全部动作预设统一使用 384x384 分辨率、拖动预设为 3 秒，且可灵直接复用 ComfyUI 提示词并完成格式转换。"""
+    expected_duration = 3 if preset == "desktop-drag" else 4
     comfy = build_preset_prompt(
         PresetPromptRequest(provider="comfyui", media_type="video", preset=preset, species=species),
         {},
     )
     assert comfy["recommended_params"] == {
         "sample_width": 384, "sample_height": 384, "output_width": 384, "output_height": 384,
+        "duration_seconds": float(expected_duration),
     }
     assert "<Picture 1>" in comfy["prompt"]
     assert "<Picture 2>" in comfy["prompt"]
-    if preset in {"desktop-music", "desktop-click", "desktop-drag"}:
+    if preset in {"desktop-music", "desktop-click"}:
         assert "【动作过程：总时长 4 秒】" in comfy["prompt"]
+    if preset == "desktop-drag":
+        assert "【动作过程：总时长 3 秒，全程连续运动无起停】" in comfy["prompt"]
     if species == "cat" and preset == "desktop-click":
         assert "逗猫棒" not in comfy["prompt"]
 
@@ -961,6 +971,7 @@ def test_desktop_video_presets_use_384_and_reuse_comfyui_prompt_for_kling(specie
                 ),
                 {},
             )
+            assert kling["recommended_params"] == {"duration": expected_duration}
             assert kling["source_prompt"] == comfy["source_prompt"]
             rendered = kling["prompt"]
             assert "<Picture" not in rendered and "Picture 1" not in rendered and "Picture 2" not in rendered

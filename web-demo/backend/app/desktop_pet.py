@@ -323,7 +323,7 @@ class DesktopPetGenerator:
             provider=provider, media_type=media_type, preset=preset, species=job["species"], model_name=model,
         )
         template = build_preset_prompt(request, {})
-        params = {"prompt": template.get("source_prompt", template["prompt"]), **template["recommended_params"]}
+        params = {"prompt": template.get("source_prompt", template["prompt"])}
         if provider == "comfyui":
             endpoint = self.settings.comfyui_base_url
             param_model = ComfyUIImageParams if is_image else ComfyUIVideoParams
@@ -336,6 +336,7 @@ class DesktopPetGenerator:
             else:
                 params.update(model=model, duration=self.settings.kling_video_duration,
                               resolution=self.settings.kling_video_resolution)
+        params.update(template["recommended_params"])
         # 每个子任务读取整套生成开始时的设置快照。
         params.update(json.loads(job.get("generation_presets_json") or "{}").get(preset, {}))
         self.db.create_debug_run(
