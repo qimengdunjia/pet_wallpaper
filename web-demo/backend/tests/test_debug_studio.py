@@ -167,7 +167,7 @@ def test_debug_endpoints_require_settings_token_and_return_meta_and_presets(tmp_
         assert "全程沿用首尾帧的背景颜色" in vid_with["prompt"]
         assert "全程沿用首尾帧的背景颜色" not in vid_without["prompt"]
 
-        # 拖动图和拖动视频沿用动态悬空姿势与 3 秒连续循环，Kling 保留首尾帧引用。
+        # 拖动图和拖动视频沿用正面悬空动态姿势与 3 秒连续循环，Kling 保留首尾帧引用。
         for provider in ("comfyui", "kling"):
             drag_pose = client.post("/api/debug/preset-prompt", headers=headers, json={
                 "provider": provider, "media_type": "image", "preset": "desktop-drag-pose", "species": "dog",
@@ -175,7 +175,8 @@ def test_debug_endpoints_require_settings_token_and_return_meta_and_presets(tmp_
             })
             assert drag_pose.status_code == 200
             assert "身体悬空" in drag_pose.json()["prompt"]
-            assert "动态瞬间" in drag_pose.json()["prompt"]
+            assert "正面朝向镜头" in drag_pose.json()["prompt"]
+            assert "不侧身不歪头" in drag_pose.json()["prompt"]
             drag_motion = client.post("/api/debug/preset-prompt", headers=headers, json={
                 "provider": provider, "media_type": "video", "preset": "desktop-drag", "species": "dog",
                 "model_name": "kling-4.0",
@@ -183,7 +184,8 @@ def test_debug_endpoints_require_settings_token_and_return_meta_and_presets(tmp_
             assert drag_motion.status_code == 200
             assert "同一张拖动姿势图" in drag_motion.json()["prompt"]
             assert "总时长 3 秒" in drag_motion.json()["prompt"]
-            assert "回到首帧的悬空动态姿势" in drag_motion.json()["prompt"]
+            assert "正面朝向镜头" in drag_motion.json()["prompt"]
+            assert "正面悬空姿势与动作相位" in drag_motion.json()["prompt"]
             if provider == "comfyui":
                 assert drag_motion.json()["recommended_params"]["duration_seconds"] == 3.0
             else:
@@ -957,7 +959,8 @@ def test_desktop_video_presets_use_384_and_reuse_comfyui_prompt_for_kling(specie
     if preset in {"desktop-music", "desktop-click"}:
         assert "【动作过程：总时长 4 秒】" in comfy["prompt"]
     if preset == "desktop-drag":
-        assert "【动作过程：总时长 3 秒，全程连续运动无起停】" in comfy["prompt"]
+        assert "【动作过程：总时长 3 秒，全程正面连续循环】" in comfy["prompt"]
+        assert "始终正面朝向镜头" in comfy["prompt"]
     if species == "cat" and preset == "desktop-click":
         assert "逗猫棒" not in comfy["prompt"]
 
