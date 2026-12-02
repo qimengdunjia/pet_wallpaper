@@ -70,17 +70,23 @@ DebugMediaType = Literal["image", "video"]
 DebugScene = Literal["wallpaper", "desktop"]
 DebugPreset = Literal[
     "portrait", "idle", "idle-video", "left", "center", "right",
-    "desktop-idle", "desktop-drag-pose", "desktop-music", "desktop-click", "desktop-drag",
+    "desktop-idle", "desktop-drag-pose", "desktop-idle-video", "desktop-music", "desktop-click", "desktop-drag",
 ]
 
 DESKTOP_IMAGE_PRESETS = {"desktop-idle", "desktop-drag-pose"}
 DESKTOP_SPECIES_NAMES = {"cat": "猫咪", "dog": "狗狗", "bird": "鸟"}
+DESKTOP_CHROMA = {"cat": "00FF00", "dog": "00FF00", "bird": "0000FF"}  # 蓝幕保留鹦鹉的绿色羽毛
 DESKTOP_DRAG_POSES = {
     "cat": "猫咪已被轻柔提起，身体悬空，四肢自然向下放松，两只前爪略弯，尾巴自然下垂。",
     "dog": "狗狗已被轻柔提起，身体悬空，四条腿自然向下放松，脚掌离地，尾巴自然下垂。",
     "bird": "鸟已在空中悬停，双翼向两侧展开，翼尖完整可见，脚爪收在腹部附近。",
 }
 DESKTOP_MOVES = {
+    "desktop-idle-video": ("待机动作", {
+        "cat": "猫咪保持坐姿，轻轻呼吸，自然眨眼一两次，耳朵偶尔微动。",
+        "dog": "狗狗保持坐姿，轻轻呼吸，自然眨眼一两次，耳朵和尾巴偶尔微动。",
+        "bird": "鸟保持站姿，轻轻呼吸，自然眨眼一两次，头部轻微活动后重新朝向镜头。",
+    }),
     "desktop-music": ("音乐播放", {
         "cat": "猫咪放松闭眼，头部和肩膀在原位跟随均匀节拍轻轻左右摆动，四爪稳定着地。",
         "dog": "狗狗放松闭眼，头部和身体跟随均匀节拍轻轻左右摆动，耳朵自然跟摆，四爪稳定着地。",
@@ -390,9 +396,10 @@ class PresetPromptRequest(BaseModel):
 
 
 def _build_desktop_preset(req: PresetPromptRequest) -> dict[str, Any]:
-    """生成桌宠图像与动作预设，使用方形绿幕和对应动作的首尾姿势。"""
+    """按请求的物种和动作返回方形色幕预设，以及供应商对应的参考帧参数。"""
     name = DESKTOP_SPECIES_NAMES[req.species]
-    background = "背景始终为均匀的纯绿 #00FF00，主体四周保留抠像留白，无渐变、地面投影或绿光溢色。"
+    color = "蓝" if req.species == "bird" else "绿"
+    background = f"背景始终为均匀的纯{color} #{DESKTOP_CHROMA[req.species]}，主体四周保留抠像留白，无渐变、地面投影或{color}光溢色。"
     if req.preset in DESKTOP_IMAGE_PRESETS:
         refs = KLING_IMAGE_4_REFS if req.model_name == "kling-4.0" else KLING_IMAGE_REFS
         reference = refs[0] if req.provider == "kling" else "<Picture 1>"
@@ -798,6 +805,17 @@ class DebugRunner:
                 self._tasks.pop(run_id)
 
         task.add_done_callback(_cleanup)
+
+    async def wait_for_run(self, run_id: str) -> dict:
+        """执行或接续指定模型任务并返回终态，调用者取消等待时保留远端执行状态。"""
+        run = self.db.get_debug_run_any(run_id)
+        if run and run["status"] in {"queued", "running"}:
+            self.enqueue(run_id)
+            await asyncio.shield(self._tasks[run_id])
+            run = self.db.get_debug_run_any(run_id)
+        if run is None:
+            raise ProviderError("模型任务记录不存在")
+        return run
 
     async def cancel_run(self, session_id: str, run_id: str) -> dict | None:
         """按会话取消指定任务，返回最新记录，无法确认远端取消时抛出冲突。"""

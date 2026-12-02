@@ -1,16 +1,24 @@
 <!-- 文件用途：在车机桌面显示透明桌宠，并播放待机、音乐、点击和拖动动效。 -->
 <script setup lang="ts">
-import { onBeforeUnmount, ref, watch } from "vue";
+import { onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { clampPosition, desktopPetState, persistDesktopPlacement } from "@/stores/desktopPetStore";
-import type { DesktopPet } from "@/types";
+import type { DesktopPet, DesktopPetMotion } from "@/types";
 
 const props = defineProps<{ pet: DesktopPet }>();
 const area = ref<HTMLElement | null>(null);
-const motion = ref<"idle" | "music" | "click" | "drag">(desktopPetState.musicPlaying ? "music" : "idle");
+const motion = ref<DesktopPetMotion>(desktopPetState.musicPlaying ? "music" : "idle");
+const visibleMotion = ref<DesktopPetMotion | null>(null);
+const videos: Partial<Record<DesktopPetMotion, HTMLVideoElement>> = {};
+let playback = 0;
 // 记录按下时的坐标，短按和拖动只会触发其中一种动作。
 let pointer: { id: number; clientX: number; clientY: number; x: number; y: number } | null = null;
 let audio: AudioContext | undefined;
-onBeforeUnmount(() => { if (audio) void audio.close(); });
+onMounted(playMotion);
+onBeforeUnmount(() => {
+  playback += 1;
+  for (const video of Object.values(videos)) video.pause();
+  if (audio) void audio.close();
+});
 
 function settleMotion() {
   motion.value = desktopPetState.musicPlaying ? "music" : "idle";
@@ -18,7 +26,32 @@ function settleMotion() {
 
 watch(() => desktopPetState.musicPlaying, (playing) => {
   if (playing && motion.value === "idle") settleMotion();
+  if (!playing && motion.value === "music" && visibleMotion.value !== "music") settleMotion();
 });
+watch(motion, playMotion, { flush: "post" });
+
+function bindVideo(slot: DesktopPetMotion, element: unknown) {
+  if (element instanceof HTMLVideoElement) videos[slot] = element;
+}
+
+function playMotion() {
+  const revision = ++playback;
+  const slot = motion.value;
+  visibleMotion.value = null;
+  for (const video of Object.values(videos)) video.pause();
+  const video = videos[slot];
+  if (!video) return;
+  video.currentTime = 0;
+  void video.play().catch(() => {
+    if (revision === playback) onVideoError(slot);
+  });
+}
+
+function onVideoError(slot: DesktopPetMotion) {
+  if (slot !== motion.value) return;
+  visibleMotion.value = null;
+  if (slot === "click") settleMotion();
+}
 
 function playClick() {
   if (motion.value === "click") return;
@@ -83,7 +116,6 @@ function endPointer(event: PointerEvent) {
       class="desktop-companion"
       :aria-label="`${pet.name}，点击互动或拖动`"
       :data-motion="motion"
-      :data-species="pet.species"
       data-testid="desktop-pet-companion"
       :style="{ '--pet-x': `${desktopPetState.x * 100}%`, '--pet-y': `${desktopPetState.y * 100}%` }"
       @pointerdown.stop="startPointer"
@@ -95,13 +127,30 @@ function endPointer(event: PointerEvent) {
     >
       <span v-if="motion === 'click'" class="pet-bubble">{{ pet.species === "bird" ? "啾啾！" : "陪我玩呀！" }}</span>
       <span v-if="motion === 'music'" class="pet-note" aria-hidden="true">♪</span>
-      <img
-        :src="pet.image_url"
-        alt=""
-        draggable="false"
-        @animationend="motion === 'click' && settleMotion()"
-        @animationiteration="motion === 'music' && !desktopPetState.musicPlaying && settleMotion()"
-      />
+      <span class="pet-media">
+        <img
+          v-show="visibleMotion !== motion"
+          :src="motion === 'drag' ? pet.drag_pose_url : pet.image_url"
+          alt=""
+          draggable="false"
+        />
+        <video
+          v-for="(url, slot) in pet.videos"
+          :key="slot"
+          :ref="(element) => bindVideo(slot, element)"
+          :class="{ visible: visibleMotion === slot && motion === slot }"
+          :src="url"
+          :loop="slot === 'idle' || slot === 'drag' || (slot === 'music' && desktopPetState.musicPlaying)"
+          :data-motion-video="slot"
+          muted
+          playsinline
+          preload="auto"
+          aria-hidden="true"
+          @playing="motion === slot && (visibleMotion = slot)"
+          @ended="motion === slot && settleMotion()"
+          @error="onVideoError(slot)"
+        ></video>
+      </span>
       <span class="pet-name">{{ pet.name }}</span>
     </button>
   </div>
@@ -134,24 +183,18 @@ function endPointer(event: PointerEvent) {
 }
 
 .desktop-companion[data-motion="drag"] { cursor: grabbing; }
-.desktop-companion img {
+.pet-media {
+  position: relative;
   display: block;
   width: 100%;
-  height: clamp(90px, 19vh, 172px);
-  object-fit: contain;
-  object-position: bottom;
+  aspect-ratio: 1;
   filter: drop-shadow(0 9px 6px #14233969);
-  transform-origin: center 92%;
   pointer-events: none;
 }
-
-[data-motion="idle"] img { animation: pet-idle 3.1s ease-in-out infinite; }
-[data-motion="music"] img { animation: pet-music 0.95s ease-in-out infinite; }
-[data-motion="click"] img { animation: pet-pounce 0.85s ease-in-out both; }
-[data-motion="click"][data-species="dog"] img { animation-name: pet-greet; }
-[data-motion="click"][data-species="bird"] img { animation-name: pet-peck; }
-[data-motion="drag"] img { animation: pet-swing 0.5s ease-in-out infinite; }
-[data-motion="drag"][data-species="bird"] img { animation-name: pet-flutter; }
+.pet-media img,
+.pet-media video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
+.pet-media video { opacity: 0; }
+.pet-media video.visible { opacity: 1; }
 
 .pet-name,
 .pet-bubble {
@@ -172,37 +215,4 @@ function endPointer(event: PointerEvent) {
 .pet-bubble { position: absolute; bottom: 100%; margin-bottom: 5px; }
 .pet-note { position: absolute; right: 0; top: 3%; color: #4b52a2; text-shadow: 0 0 5px #fff; font-size: 28px; }
 
-@keyframes pet-idle {
-  0%, 100% { transform: scale(1); }
-  50% { transform: scale(1.012, 1.028); }
-}
-@keyframes pet-music {
-  0%, 100% { transform: rotate(0deg); }
-  25% { transform: rotate(-8deg) translateY(-4%); }
-  75% { transform: rotate(8deg) translateY(-4%); }
-}
-@keyframes pet-pounce {
-  0%, 100% { transform: none; }
-  24% { transform: scale(1.06, 0.91); }
-  57% { transform: translate(10%, -19%) rotate(-9deg) scale(1.09); }
-  80% { transform: translateY(-4%) rotate(4deg); }
-}
-@keyframes pet-greet {
-  0%, 100% { transform: none; }
-  35% { transform: translateY(-12%) scale(1.16) rotate(-5deg); }
-  65% { transform: translateY(-5%) scale(1.1) rotate(6deg); }
-}
-@keyframes pet-peck {
-  0%, 100% { transform: none; }
-  32%, 65% { transform: translateY(-4%) rotate(-13deg); }
-  48%, 83% { transform: translateY(-10%) rotate(4deg); }
-}
-@keyframes pet-swing {
-  0%, 100% { transform: translateY(-11%) rotate(-6deg); }
-  50% { transform: translateY(-15%) rotate(7deg); }
-}
-@keyframes pet-flutter {
-  0%, 100% { transform: translateY(-9%) rotate(-9deg) scale(1.08, 0.96); }
-  50% { transform: translateY(-20%) rotate(6deg) scale(0.94, 1.08); }
-}
 </style>

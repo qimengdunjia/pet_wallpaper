@@ -43,6 +43,12 @@ ssh -N -L 127.0.0.1:18188:127.0.0.1:8188 -L 127.0.0.1:18189:127.0.0.1:8189 z890u
 
 可灵视频默认使用 `kling-3.0`、`1080p` 和 4 秒，可通过 `KLING_VIDEO_MODEL`、`KLING_VIDEO_RESOLUTION`、`KLING_VIDEO_DURATION` 调整。创建任务时保存这三项参数。`KLING_VIDEO_CONCURRENCY` 控制每个任务同时提交、查询及下载的视频数，取值 1～4，默认 4。正式生成的默认供应商由 `DEMO_PROVIDER` 指定；通过底栏齿轮直接打开的「生成调试台」支持独立调整 ComfyUI 与可灵各项参数。
 
+## 桌宠生成
+
+桌宠随 `DEMO_PROVIDER` 使用 ComfyUI 或可灵。壁纸启用 `mock` 时，桌宠仍通过 `COMFYUI_BASE_URL` 生成。猫、狗使用绿幕，鹦鹉使用蓝幕以保留绿色羽毛。FFmpeg 为生成结果移除色幕并输出透明 PNG 和 VP9 WebM。
+
+提交 `POST /api/desktop-pets/{pet_id}` 后，网页通过 `GET /api/desktop-pets` 查询进度。服务重启会接续已落盘的模型任务，两张图片与四段视频均通过校验后才发布。旧版静态桌宠需要从原档案重新生成。
+
 ## 装扮流程
 
 前端上传原照时向 `POST /api/generations` 传入 `require_decoration=true`。正面照生成后，任务进入 `awaiting_decoration`，前端用 `preview_url` 和选项参数获取合成预览。

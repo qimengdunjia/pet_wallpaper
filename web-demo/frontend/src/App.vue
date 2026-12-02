@@ -8,7 +8,7 @@ import {
   fetchPets,
 } from "@/lib/api";
 import { preloadAssetVideosBackground, preloadTransitionVideos } from "@/lib/preload";
-import { activeDesktopPet, desktopPetState, loadDesktopPets } from "@/stores/desktopPetStore";
+import { activeDesktopPet, desktopPetState, loadDesktopPets, stopDesktopPetPolling } from "@/stores/desktopPetStore";
 import {
   needsDecoration,
   readDecorationBatch,
@@ -182,6 +182,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   window.removeEventListener("hashchange", handleHashChange);
   stopAllPolling();
+  stopDesktopPetPolling();
 });
 </script>
 

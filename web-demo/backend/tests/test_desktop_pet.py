@@ -1,0 +1,123 @@
+"""文件用途：回归桌宠的模型生成、断点恢复、透明素材发布与失败保护。"""
+
+from __future__ import annotations
+
+import io
+import shutil
+import subprocess
+import time
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+from PIL import Image, ImageDraw
+
+from app.comfyui_workflows import OUTPUT_NODE
+from app.config import Settings
+from app.debug_runner import DebugRunner
+from app.main import create_app
+
+
+def test_desktop_pet_resumes_generation_and_publishes_only_complete_model_bundle(tmp_path: Path, monkeypatch):
+    """模拟 ComfyUI 返回色幕成品，验证一套六项任务、透明通道、会话隔离和失败重试。"""
+    still = tmp_path / "model.png"
+    clip = tmp_path / "model.mp4"
+    image = Image.new("RGB", (192, 192), "#00ff00")
+    ImageDraw.Draw(image).ellipse((52, 28, 140, 155), fill="#b07558")
+    image.save(still)
+    subprocess.run([
+        "ffmpeg", "-v", "error", "-loop", "1", "-framerate", "8", "-i", str(still),
+        "-t", "1", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-threads", "1", str(clip),
+    ], check=True, timeout=15)
+
+    graphs = {}  # 按远端任务 ID 记录每次提交的真实工作流
+    uploaded = {}
+    blocked = True
+    fail_next = False
+
+    async def upload(_self, _endpoint, path, name, **_kwargs):
+        uploaded[name] = path
+        return name
+
+    async def comfy_json(_self, method, endpoint, **kwargs):
+        if method == "POST":
+            body = kwargs["json"]
+            assert body["prompt_id"] not in graphs, "重启后不应重新提交已提交的模型任务"
+            graphs[body["prompt_id"]] = body["prompt"]
+            return {"prompt_id": body["prompt_id"]}
+        task_id = endpoint.rsplit("/", 1)[-1]
+        if blocked:
+            return {}
+        graph = graphs[task_id]
+        if fail_next:
+            return {task_id: {"status": {"status_str": "error"}}}
+        is_image = graph[OUTPUT_NODE]["class_type"] == "SaveImage"
+        return {task_id: {"outputs": {OUTPUT_NODE: {
+            "images" if is_image else "videos": [
+                {"filename": "model.png" if is_image else "model.mp4", "type": "output"},
+            ],
+        }}}}
+
+    async def download(_self, _endpoint, item, target, **_kwargs):
+        shutil.copyfile(still if item["filename"].endswith(".png") else clip, target)
+
+    monkeypatch.setattr(DebugRunner, "_comfy_upload", upload)
+    monkeypatch.setattr(DebugRunner, "_comfy_json", comfy_json)
+    monkeypatch.setattr(DebugRunner, "_comfy_download", download)
+    assets_dir = Path(__file__).resolve().parents[2] / "assets"
+    settings = Settings(data_dir=tmp_path / "data", assets_dir=assets_dir, comfyui_poll_seconds=0.02)
+    headers = {"X-Demo-Session": "desk-model"}
+    route = "/api/desktop-pets/preset-dog"
+
+    def wait_until(client, condition):
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            response = client.get("/api/desktop-pets", headers=headers).json()
+            if condition(response):
+                return response
+            time.sleep(0.05)
+        raise AssertionError(response)
+
+    with TestClient(create_app(settings)) as client:
+        first = client.post(route, headers=headers, data={"request_key": "first"})
+        assert first.status_code == 202
+        job = first.json()["job"]
+        assert job["status"] == "queued"
+        partial = wait_until(client, lambda data: bool(graphs) and data["jobs"][0]["status"] == "running")
+        assert partial["pets"] == []
+        early_url = f"/api/media/desktop-pets/preset-dog/{job['id']}/still"
+        assert client.get(early_url, headers=headers).status_code == 404
+        duplicate = client.post(route, headers=headers, data={"request_key": "duplicate"}).json()["job"]
+        assert duplicate["id"] == job["id"]
+
+    blocked = False
+    with TestClient(create_app(settings)) as client:
+        complete = wait_until(client, lambda data: data["jobs"][0]["status"] in {"ready", "failed"})
+        assert complete["jobs"][0]["status"] == "ready", complete
+        assert complete["jobs"][0]["completed_steps"] == 6
+        pet = complete["pets"][0]
+        assert pet["id"] == "preset-dog"
+        assert list(pet["videos"]) == ["idle", "music", "click", "drag"]
+        assert [graph[OUTPUT_NODE]["class_type"] for graph in graphs.values()] == ["SaveImage"] * 2 + ["SaveVideo"] * 4
+        references = list(uploaded.values())
+        assert [path.name for path in references] == ["source.jpg"] + ["output-0.png"] * 5
+        assert references[1:5] == [references[1]] * 4
+        assert references[5] != references[1]
+        for url in (pet["image_url"], pet["drag_pose_url"]):
+            with Image.open(io.BytesIO(client.get(url).content)) as published:
+                assert published.mode == "RGBA"
+                assert published.getpixel((0, 0))[3] == 0
+                assert published.getpixel((256, 256))[3] == 255
+        for url in pet["videos"].values():
+            response = client.get(url, headers={"Range": "bytes=0-7"})
+            assert response.status_code == 206
+            assert response.headers["content-type"] == "video/webm"
+            assert response.content.startswith(b"\x1a\x45\xdf\xa3")
+        assert client.get("/api/desktop-pets", headers={"X-Demo-Session": "other"}).json()["pets"] == []
+        assert client.get(pet["image_url"], headers={"X-Demo-Session": "other"}).status_code == 404
+
+        fail_next = True
+        again = client.post(route, headers=headers, data={"request_key": "second"})
+        assert again.json()["job"]["id"] != job["id"]
+        failed = wait_until(client, lambda data: data["jobs"][0]["status"] == "failed")
+        assert failed["pets"] == [pet]
+        assert len(graphs) == 7

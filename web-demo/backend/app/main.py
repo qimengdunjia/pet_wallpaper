@@ -40,7 +40,10 @@ from .debug_runner import (
     validate_http_endpoint,
 )
 from .decoration import BACKGROUNDS, THUMBNAILS, Accessory, Background, Decoration, compose_decoration, styled_video_prompt
-from .desktop_pet import DesktopPetPhotoError, DesktopPetRenderer
+from .desktop_pet import (
+    DESKTOP_IMAGES, DESKTOP_PRESETS, DESKTOP_STEPS, DESKTOP_VIDEOS,
+    DesktopPetGenerator, DesktopPetPhotoError, DesktopPetRecognizer,
+)
 from .generation_settings import SettingsAccess, SettingsLogin, default_generation_settings
 from .media import PhotoValidationError, inspect_image, inspect_video, normalize_photo
 from .providers import (
@@ -339,7 +342,8 @@ def create_app(
     runner = debug_runner or DebugRunner(config, db)
     settings_access = SettingsAccess(config.data_dir, config.settings_password)
     default_generation = default_generation_settings(config.provider)
-    desktop_renderer = DesktopPetRenderer(config.assets_dir / "desktop-pets" / "nanodet.onnx")
+    desktop_recognizer = DesktopPetRecognizer(config.assets_dir / "desktop-pets" / "nanodet.onnx")
+    desktop_generator = DesktopPetGenerator(config, db, runner)
 
     def require_settings_token(authorization: str = "", query_token: str = "") -> None:
         header_val = authorization or (f"Bearer {query_token}" if query_token else "")
@@ -351,8 +355,10 @@ def create_app(
         await worker.start()
         try:
             await runner.start()
+            desktop_generator.start()
             yield
         finally:
+            await desktop_generator.close()
             await runner.close()
             await worker.close()
             db.close()
@@ -774,7 +780,7 @@ def create_app(
         await worker.cancel_jobs(deleted["jobs"])
 
         shutil.rmtree(config.data_dir / "uploads" / pet_id, ignore_errors=True)
-        desktop_image_path(session_id, pet_id).unlink(missing_ok=True)
+        desktop_generator.remove(session_id, pet_id)
         for job_id in deleted["job_ids"]:
             shutil.rmtree(config.data_dir / "versions" / job_id, ignore_errors=True)
         for rel_path in deleted["photo_paths"]:
@@ -1055,6 +1061,9 @@ def create_app(
         }
 
     def get_desktop_profile(session_id: str, pet_id: str) -> dict:
+        species = pet_id.removeprefix("preset-")
+        if pet_id.startswith("preset-") and species in DESKTOP_PRESETS:
+            return {"id": pet_id, "name": DESKTOP_PRESETS[species], "species": species}
         pet = db.get_pet(session_id, pet_id)
         if pet and pet["active_version_id"]:
             return pet
@@ -1064,17 +1073,22 @@ def create_app(
                 return wallpaper["pet"]
         raise HTTPException(404, "请先为这只宠物生成车机壁纸")
 
-    def desktop_image_path(session_id: str, pet_id: str) -> Path:
-        return config.data_dir / "desktop-pets" / session_id / f"{pet_id}.png"
-
-    def serialize_desktop_pet(pet: dict, session_id: str, path: Path) -> dict:
+    def serialize_desktop_pet(pet: dict, session_id: str, version: str) -> dict:
         suffix = _session_suffix(session_id)
-        separator = "&" if suffix else "?"
+        base = f"/api/media/desktop-pets/{pet['id']}/{version}"
         return {
             "id": pet["id"],
             "name": pet["name"],
             "species": pet["species"],
-            "image_url": f"/api/media/desktop-pets/{pet['id']}{suffix}{separator}v={path.stat().st_mtime_ns}",
+            "image_url": f"{base}/still{suffix}",
+            "drag_pose_url": f"{base}/drag-pose{suffix}",
+            "videos": {slot: f"{base}/{slot}{suffix}" for slot in DESKTOP_VIDEOS},
+        }
+
+    def serialize_desktop_job(job: dict) -> dict:
+        return {
+            **{key: job[key] for key in ("id", "pet_id", "status", "completed_steps", "error_message")},
+            "total_steps": len(DESKTOP_STEPS),
         }
 
     async def desktop_source(pet: dict, photo: UploadFile | None) -> bytes:
@@ -1100,7 +1114,7 @@ def create_app(
 
     @app.get("/api/assets/desktop-pets/{species}")
     def get_desktop_preset(species: Literal["cat", "dog", "bird"]):
-        """读取内置桌宠的透明素材。species 为预设物种，返回 WebP 文件。"""
+        """读取调试台所用的内置参考图。species 为参考图物种，返回 WebP。"""
         if species == "bird":
             path = config.assets_dir / "desktop-pets" / "bird.webp"
         else:
@@ -1111,61 +1125,81 @@ def create_app(
 
     @app.get("/api/desktop-pets")
     def list_desktop_pets(request: Request):
-        """列出当前会话中已生成的桌宠，名字取自关联的壁纸档案。"""
+        """返回当前会话的模型生成任务和已发布桌宠，名称取自预设或壁纸档案。"""
         session_id = resolve_session_id(request)
-        profiles = [pet for pet in db.list_pets(session_id) if pet["active_version_id"]]
-        default_path = desktop_image_path(session_id, DEFAULT_WALLPAPER_PET_ID)
-        if default_path.is_file():
-            profiles.append(get_desktop_profile(session_id, DEFAULT_WALLPAPER_PET_ID))
-        return {"pets": [
-            serialize_desktop_pet(pet, session_id, path)
-            for pet in profiles
-            if (path := desktop_image_path(session_id, pet["id"])).is_file()
-        ]}
+        jobs, pets = [], []
+        for job in db.list_desktop_jobs(session_id):
+            try:
+                pet = get_desktop_profile(session_id, job["pet_id"])
+            except HTTPException:
+                continue
+            jobs.append(serialize_desktop_job(job))
+            version = job["published_id"]
+            if version:
+                pets.append(serialize_desktop_pet(pet, session_id, version))
+        return {"pets": pets, "jobs": jobs}
 
     @app.post("/api/desktop-pets/{pet_id}/recognize")
     async def recognize_desktop_pet(request: Request, pet_id: str, photo: UploadFile | None = File(None)):
         """对上传照片或档案原照运行物种识别，返回识别到的物种及是否匹配档案。"""
         pet = get_desktop_profile(resolve_session_id(request), pet_id)
+        if pet_id.startswith("preset-"):
+            raise HTTPException(422, "内置桌宠已有模型参考图")
         source = await desktop_source(pet, photo)
         try:
-            match = await asyncio.to_thread(desktop_renderer.recognize, source)
+            match = await asyncio.to_thread(desktop_recognizer.recognize, source)
         except DesktopPetPhotoError as exc:
             raise HTTPException(422, str(exc)) from exc
         return {"species": match.species, "matches_profile": match.species == pet["species"]}
 
-    @app.post("/api/desktop-pets/{pet_id}")
-    async def generate_desktop_pet(request: Request, pet_id: str, photo: UploadFile | None = File(None)):
-        """从照片生成透明桌宠，返回关联档案的名称、物种和新素材地址。"""
+    @app.post("/api/desktop-pets/{pet_id}", status_code=202)
+    async def generate_desktop_pet(
+        request: Request, pet_id: str, photo: UploadFile | None = File(None),
+        request_key: Annotated[str | None, Form(max_length=100)] = None,
+    ):
+        """接受指定档案或预设的生成任务，返回任务状态供前端查询。"""
         session_id = resolve_session_id(request)
         pet = get_desktop_profile(session_id, pet_id)
-        source = await desktop_source(pet, photo)
-        try:
-            image = await asyncio.to_thread(desktop_renderer.render, source, pet["species"])
-        except DesktopPetPhotoError as exc:
-            raise HTTPException(422, str(exc)) from exc
+        existing = next((job for job in db.list_desktop_jobs(session_id) if job["pet_id"] == pet_id), None)
+        if existing and (existing["status"] in {"queued", "running"} or existing["request_key"] == request_key):
+            return {"job": serialize_desktop_job(existing)}
+        if desktop_generator.provider == "kling" and not config.kling_api_key:
+            raise HTTPException(503, "请先在后端配置可灵生成服务")
+        if pet_id.startswith("preset-"):
+            if photo is not None:
+                raise HTTPException(422, "上传照片请选择自定义桌宠")
+            try:
+                source = await asyncio.to_thread(desktop_generator.preset_source, pet["species"])
+            except OSError as exc:
+                raise HTTPException(503, "缺少预设桌宠参考图") from exc
+        else:
+            source = await desktop_source(pet, photo)
+            try:
+                match = await asyncio.to_thread(desktop_recognizer.recognize, source)
+            except DesktopPetPhotoError as exc:
+                raise HTTPException(422, str(exc)) from exc
+            if match.species != pet["species"]:
+                raise HTTPException(422, "照片中的宠物类型与所选档案不一致，请换一张照片")
 
-        # 仅在成品可用后替换已发布的素材，保留当前壁纸和之前的桌宠。
+        # 验图期间档案可能被另一个请求删除，提交前重新检查。
         pet = get_desktop_profile(session_id, pet_id)
-        path = desktop_image_path(session_id, pet["id"])
-        path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = path.with_name(f"{path.stem}-{uuid.uuid4().hex}.part")
-        try:
-            temporary.write_bytes(image)
-            temporary.replace(path)
-        finally:
-            temporary.unlink(missing_ok=True)
-        return {"pet": serialize_desktop_pet(pet, session_id, path)}
+        job = desktop_generator.submit(session_id, pet, source, request_key or uuid.uuid4().hex)
+        return {"job": serialize_desktop_job(job)}
 
-    @app.get("/api/media/desktop-pets/{pet_id}")
-    def get_desktop_pet_image(request: Request, pet_id: str):
-        """按会话和档案读取生成的透明 PNG。"""
+    @app.get("/api/media/desktop-pets/{pet_id}/{version}/{slot}")
+    def get_desktop_pet_media(
+        request: Request, pet_id: str, version: Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{32}$")],
+        slot: Literal["still", "drag-pose", "idle", "music", "click", "drag"],
+    ):
+        """按会话、档案和完整版本返回透明 PNG 或支持范围读取的 WebM。"""
         session_id = resolve_session_id(request)
-        pet = get_desktop_profile(session_id, pet_id)
-        path = desktop_image_path(session_id, pet["id"])
+        get_desktop_profile(session_id, pet_id)
+        is_image = slot in DESKTOP_IMAGES
+        folder = desktop_generator.bundle_dir(session_id, pet_id, version)
+        path = folder / "media" / f"{slot}{'.png' if is_image else '.webm'}"
         if not path.is_file():
-            raise HTTPException(404, "桌宠尚未生成")
-        return FileResponse(path, media_type="image/png")
+            raise HTTPException(404, "桌宠素材不存在")
+        return FileResponse(path, media_type="image/png" if is_image else "video/webm")
 
     @app.get("/api/media/pets/{pet_id}/original")
     def get_pet_original_photo(request: Request, pet_id: str):

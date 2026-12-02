@@ -1,10 +1,10 @@
 <!-- 文件用途：预览内置桌宠，并从既有壁纸宠物档案直接生成桌宠。 -->
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from "vue";
-import { generateDesktopPet, recognizeDesktopPet } from "@/lib/api";
+import { createIdempotencyKey, recognizeDesktopPet } from "@/lib/api";
 import {
-  desktopPetState, desktopPresets, desktopSpeciesLabels, hideDesktopPet, loadDesktopPets,
-  placeDesktopPet, saveDesktopPet,
+  desktopPetState, desktopPresets, desktopSpeciesLabels, hideDesktopPet, isDesktopPetGenerating,
+  loadDesktopPets, placeDesktopPet, submitDesktopPet,
 } from "@/stores/desktopPetStore";
 import { getAllPets } from "@/stores/petStore";
 import { playerState } from "@/stores/playerStore";
@@ -23,14 +23,25 @@ const photoUrl = ref("");
 const photoPreview = computed(() => photoUrl.value || profile.value?.original_photo_url || "");
 const detected = ref<{ species: DesktopPetSpecies; matches_profile: boolean } | null>(null);
 const autoPlace = ref(true);
-const pending = ref<"recognize" | "generate" | "place" | null>(null);
+const pending = ref<"recognize" | "submit" | "place" | null>(null);
 const error = ref("");
-const pets = computed(() => page.value === "preset" ? desktopPresets : desktopPetState.customPets);
+const pets = computed(() => page.value === "preset" ? desktopPresets : profiles.value.filter(
+  (pet) => desktopPetState.jobs.some((job) => job.pet_id === pet.id),
+));
 const selected = computed(() => pets.value.find((pet) => pet.id === selectedId.value) ?? pets.value[0]);
+const assets = computed(() => new Map(desktopPetState.pets.map((pet) => [pet.id, pet])));
+const selectedAsset = computed(() => assets.value.get(selected.value?.id ?? ""));
+const job = computed(() => desktopPetState.jobs.find((item) =>
+  item.pet_id === (page.value === "create" ? profileId.value : selected.value?.id),
+));
+const generating = computed(() => isDesktopPetGenerating(job.value));
+let requestKey: { petId: string; key: string } | undefined;
+const submitted = ref<{ id: string; petId: string; autoPlace: boolean; page: typeof page.value }>();
 
 watch(profileId, () => {
   setPhoto(null);
 });
+void loadDesktopPets().catch((err: Error) => { error.value = err.message; });
 onBeforeUnmount(() => {
   if (photoUrl.value) URL.revokeObjectURL(photoUrl.value);
 });
@@ -48,6 +59,7 @@ function setPhoto(file: File | null) {
   photo.value = file;
   photoUrl.value = file ? URL.createObjectURL(file) : "";
   detected.value = null;
+  requestKey = undefined;
   error.value = "";
 }
 
@@ -76,27 +88,46 @@ async function recognize() {
   }
 }
 
-async function generate() {
-  if (!profile.value || !detected.value?.matches_profile || pending.value) return;
+async function generate(id: string, source: File | null = null) {
+  if (pending.value || generating.value) return;
   const revision = systemState.routeRevision;
-  pending.value = "generate";
+  const generatingPage = page.value;
+  pending.value = "submit";
   error.value = "";
+  if (requestKey?.petId !== id) requestKey = { petId: id, key: createIdempotencyKey("desktop") };
   try {
-    const pet = await generateDesktopPet(profile.value.id, photo.value);
-    saveDesktopPet(pet);
-    if (revision !== systemState.routeRevision) return;
-    selectedId.value = pet.id;
-    page.value = "custom";
-    if (autoPlace.value) {
-      await placeDesktopPet(pet);
-      if (revision === systemState.routeRevision) leave();
+    const task = await submitDesktopPet(id, source, requestKey.key);
+    requestKey = undefined;
+    if (revision === systemState.routeRevision) {
+      submitted.value = { id: task.id, petId: id, autoPlace: generatingPage === "create" && autoPlace.value, page: generatingPage };
     }
-    showToast(`${pet.name}的桌宠已生成`, "success");
   } catch (err) {
     error.value = err instanceof Error ? err.message : "桌宠生成失败，请重试";
   } finally {
     pending.value = null;
   }
+}
+
+watch([() => desktopPetState.jobs, submitted], ([jobs, submission]) => {
+  const task = jobs.find(({ id }) => id === submission?.id);
+  if (!task || (task.status !== "ready" && task.status !== "failed") || !submission) return;
+  submitted.value = undefined;
+  const pet = assets.value.get(submission.petId);
+  if (task.status !== "ready" || !pet || page.value !== submission.page) return;
+  const visibleId = page.value === "create" ? profileId.value : selected.value?.id;
+  if (visibleId !== pet.id) return;
+  selectedId.value = pet.id;
+  if (page.value === "create") page.value = "custom";
+  if (submission.autoPlace && systemState.drivingMode === "parked") {
+    void place(pet);
+  } else {
+    showToast(`${pet.name}的桌宠已生成`, "success");
+  }
+});
+
+function editProfile(id: string) {
+  profileId.value = id;
+  openPage("create");
 }
 
 async function place(pet: DesktopPet) {
@@ -139,13 +170,13 @@ async function place(pet: DesktopPet) {
             :disabled="!!pending"
             @click="selectedId = pet.id; error = ''; if (page === 'create') page = 'custom'"
           >
-            <span class="desk-item-art"><img :src="pet.image_url" alt="" /></span>
+            <span v-if="assets.has(pet.id)" class="desk-item-art"><img :src="assets.get(pet.id)?.image_url" alt="" /></span>
             <span class="desk-item-name">{{ pet.name }}</span>
             <span v-if="pet.id === desktopPetState.petId" class="desk-playing">陪伴中</span>
           </button>
         </aside>
 
-        <form v-if="page === 'create'" class="desk-panel desk-form" @submit.prevent="detected?.matches_profile ? generate() : recognize()">
+        <form v-if="page === 'create'" class="desk-panel desk-form" @submit.prevent="detected?.matches_profile && profile ? generate(profile.id, photo) : recognize()">
           <h2>生成桌宠</h2>
           <template v-if="profiles.length">
             <label class="desk-field">
@@ -158,22 +189,23 @@ async function place(pet: DesktopPet) {
               <img v-if="photoPreview" :src="photoPreview" alt="用于生成的宠物照片" />
               <div>
                 <strong>{{ photo ? "已选择照片" : "壁纸档案原照" }}</strong>
-                <input id="desktop-pet-photo" class="desk-file" type="file" accept="image/jpeg,image/png" :disabled="!!pending" @change="onChoosePhoto" />
-                <label class="desk-upload" for="desktop-pet-photo" :class="{ disabled: !!pending }">上传照片</label>
+                <input id="desktop-pet-photo" class="desk-file" type="file" accept="image/jpeg,image/png" :disabled="!!pending || generating" @change="onChoosePhoto" />
+                <label class="desk-upload" for="desktop-pet-photo" :class="{ disabled: !!pending || generating }">上传照片</label>
               </div>
             </div>
             <p v-if="detected" class="desk-detection" :class="{ invalid: !detected.matches_profile }" role="status">
               识别结果：{{ desktopSpeciesLabels[detected.species] }}<span v-if="!detected.matches_profile">，与档案不一致</span>
             </p>
-            <p v-if="error" class="desk-error" role="alert">{{ error }}</p>
+            <p v-if="generating && job" class="desk-detection" role="status">正在生成素材 {{ job.completed_steps }}/{{ job.total_steps }}</p>
+            <p v-if="error || job?.error_message" class="desk-error" role="alert">{{ error || job?.error_message }}</p>
             <div class="desk-form-actions">
-              <label class="desk-checkbox"><input v-model="autoPlace" type="checkbox" :disabled="!!pending" /> 生成后放置桌面</label>
+              <label class="desk-checkbox"><input v-model="autoPlace" type="checkbox" :disabled="!!pending || generating" /> 生成后放置桌面</label>
               <button
                 class="btn btn-black desk-primary"
                 type="submit"
-                :disabled="!!pending || !photoPreview || detected?.matches_profile === false"
+                :disabled="!!pending || generating || !photoPreview || detected?.matches_profile === false"
               >
-                {{ pending === "recognize" ? "正在识别…" : pending === "generate" ? "正在生成…" : detected ? "生成桌宠" : "识别照片" }}
+                {{ pending === "recognize" ? "正在识别…" : pending === "submit" ? "正在提交…" : detected ? "生成桌宠" : "识别照片" }}
               </button>
             </div>
           </template>
@@ -182,16 +214,20 @@ async function place(pet: DesktopPet) {
 
         <div v-else-if="selected" class="desk-panel desk-preview" :data-species="selected.species">
           <div class="desk-art">
-            <div class="desk-plinth" aria-hidden="true" />
-            <img :key="selected.image_url" :src="selected.image_url" :alt="selected.name" />
+            <img v-if="selectedAsset" :key="selectedAsset.image_url" :src="selectedAsset.image_url" :alt="selected.name" />
           </div>
           <div class="desk-preview-footer">
             <div>
               <h2>{{ selected.name }}</h2>
-              <p v-if="error" class="desk-error" role="alert">{{ error }}</p>
+              <p v-if="generating && job" class="desk-detection" role="status">正在生成素材 {{ job.completed_steps }}/{{ job.total_steps }}</p>
+              <p v-if="error || job?.error_message" class="desk-error" role="alert">{{ error || job?.error_message }}</p>
             </div>
-            <button v-if="selected.id === desktopPetState.petId" class="btn btn-ghost desk-primary" @click="hideDesktopPet">收起桌宠</button>
-            <button v-else class="btn btn-black desk-primary" :disabled="!!pending" @click="place(selected)">放置桌面</button>
+            <button v-if="selectedAsset && selected.id === desktopPetState.petId" class="btn btn-ghost desk-primary" @click="hideDesktopPet">收起桌宠</button>
+            <button v-else-if="selectedAsset" class="btn btn-black desk-primary" :disabled="!!pending" @click="place(selectedAsset)">放置桌面</button>
+            <button v-else-if="page === 'preset'" class="btn btn-black desk-primary" :disabled="!!pending || generating" @click="generate(selected.id)">
+              {{ generating ? "正在生成…" : "生成桌宠" }}
+            </button>
+            <button v-else-if="!generating" class="btn btn-black desk-primary" @click="editProfile(selected.id)">重新生成</button>
           </div>
         </div>
 
@@ -276,7 +312,6 @@ async function place(pet: DesktopPet) {
 }
 .desk-preview[data-species="dog"] .desk-art { background: radial-gradient(ellipse at 55% 50%, #fff9, transparent 62%), linear-gradient(150deg, #fff0ce, #e3eafc); }
 .desk-preview[data-species="bird"] .desk-art { background: radial-gradient(ellipse at 55% 50%, #fff9, transparent 62%), linear-gradient(150deg, #e9f4d6, #dceeea); }
-.desk-plinth { position: absolute; bottom: 12%; left: 23%; width: 54%; height: 11%; border-radius: 50%; background: #55638429; filter: blur(13px); }
 .desk-art img { position: absolute; inset: 5% 10% 10%; width: 80%; height: 85%; object-fit: contain; filter: drop-shadow(0 12px 10px #23395936); }
 .desk-preview-footer { min-width: 0; padding: 13px clamp(10px, 2vw, 24px); display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .desk-panel h2 { margin: 0; color: #161f35; font-size: clamp(18px, 2.4vw, 27px); }

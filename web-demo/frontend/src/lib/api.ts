@@ -13,6 +13,7 @@ import type {
   DecorationBackground,
   DecorationChoice,
   DesktopPet,
+  DesktopPetJob,
   DesktopPetSpecies,
   Gender,
   GenerationJob,
@@ -95,9 +96,9 @@ export async function fetchPets(): Promise<PetProfile[]> {
   return data.pets;
 }
 
-/** 读取当前演示会话的自定义桌宠清单。 */
-export async function fetchDesktopPets(): Promise<DesktopPet[]> {
-  return (await requestJson<{ pets: DesktopPet[] }>("/api/desktop-pets")).pets;
+/** 读取当前会话的已发布桌宠素材和生成任务。 */
+export function fetchDesktopPets() {
+  return requestJson<{ pets: DesktopPet[]; jobs: DesktopPetJob[] }>("/api/desktop-pets");
 }
 
 /** 用上传照片或壁纸档案原照识别物种，返回与档案的匹配结果。 */
@@ -110,15 +111,16 @@ export function recognizeDesktopPet(petId: string, photo: File | null) {
   );
 }
 
-/** 直接生成指定档案的桌宠透明素材，返回生成后的桌宠信息。 */
-export async function generateDesktopPet(petId: string, photo: File | null): Promise<DesktopPet> {
+/** 为档案或内置预设提交模型生成，返回已接受的任务。requestKey 用于网络重试。 */
+export async function generateDesktopPet(petId: string, photo: File | null, requestKey: string): Promise<DesktopPetJob> {
   const body = new FormData();
   if (photo) body.set("photo", photo);
-  const data = await requestJson<{ pet: DesktopPet }>(`/api/desktop-pets/${encodeURIComponent(petId)}`, {
+  body.set("request_key", requestKey);
+  const data = await requestJson<{ job: DesktopPetJob }>(`/api/desktop-pets/${encodeURIComponent(petId)}`, {
     method: "POST",
     body,
   });
-  return data.pet;
+  return data.job;
 }
 
 export async function createPet(input: {

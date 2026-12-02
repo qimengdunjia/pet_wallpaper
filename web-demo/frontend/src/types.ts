@@ -17,12 +17,24 @@ export type RouteView =
   | "debug";
 
 export type DesktopPetSpecies = Species | "bird";
+export type DesktopPetMotion = "idle" | "music" | "click" | "drag";
 
 export interface DesktopPet {
   id: string;
   name: string; // 自定义桌宠沿用车机壁纸的宠物档案名
   species: DesktopPetSpecies;
-  image_url: string;
+  image_url: string; // 图像模型生成的待机图
+  drag_pose_url: string; // 图像模型生成的拖动首尾帧
+  videos: Record<DesktopPetMotion, string>; // 按触发状态读取带透明通道的视频
+}
+
+export interface DesktopPetJob {
+  id: string;
+  pet_id: string;
+  status: "queued" | "running" | "ready" | "failed";
+  completed_steps: number; // 已生成并验收的素材数
+  total_steps: number;
+  error_message: string | null;
 }
 
 export type DecorationBackground = "cream" | "pink" | "blue" | "lavender";
@@ -133,7 +145,7 @@ export type DebugMediaType = "image" | "video";
 export type DebugScene = "wallpaper" | "desktop";
 export type DebugPreset =
   | "portrait" | "idle" | "idle-video" | "left" | "center" | "right"
-  | "desktop-idle" | "desktop-drag-pose" | "desktop-music" | "desktop-click" | "desktop-drag";
+  | "desktop-idle" | "desktop-drag-pose" | "desktop-idle-video" | "desktop-music" | "desktop-click" | "desktop-drag";
 export type DebugRunStatus = "queued" | "running" | "ready" | "failed" | "cancelled";
 
 export interface ComfyUIImageParams {

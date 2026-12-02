@@ -1,4 +1,4 @@
-"""文件用途：使用 SQLite 持久化宠物档案、异步生成任务、素材版本与上次成功壁纸记录。"""
+"""文件用途：使用 SQLite 持久化宠物档案、壁纸和桌宠生成任务及已发布素材。"""
 
 from __future__ import annotations
 
@@ -105,6 +105,20 @@ CREATE TABLE IF NOT EXISTS debug_runs (
 );
 
 CREATE INDEX IF NOT EXISTS idx_debug_runs_session ON debug_runs(session_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS desktop_jobs (
+    session_id TEXT NOT NULL,
+    pet_id TEXT NOT NULL,
+    id TEXT NOT NULL UNIQUE,
+    request_key TEXT NOT NULL,
+    species TEXT NOT NULL,
+    provider TEXT NOT NULL CHECK (provider IN ('comfyui', 'kling')),
+    status TEXT NOT NULL DEFAULT 'queued' CHECK (status IN ('queued', 'running', 'ready', 'failed')),
+    completed_steps INTEGER NOT NULL DEFAULT 0,
+    published_id TEXT,
+    error_message TEXT,
+    PRIMARY KEY (session_id, pet_id)
+);
 """
 
 
@@ -649,6 +663,53 @@ class DemoDatabase:
         """清除当前会话保存的自定义壁纸记录，恢复回默认壁纸状态。"""
         with self._lock, self._conn:
             self._conn.execute("DELETE FROM current_wallpapers WHERE session_id = ?", (session_id,))
+
+    def submit_desktop_job(
+        self, session_id: str, pet_id: str, job_id: str, request_key: str, species: str, provider: str,
+    ) -> dict:
+        """为会话和宠物创建生成任务，重复提交返回原任务，保留上次发布的版本。"""
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO desktop_jobs (session_id, pet_id, id, request_key, species, provider)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT (session_id, pet_id) DO UPDATE SET
+                    id = excluded.id, request_key = excluded.request_key, species = excluded.species,
+                    provider = excluded.provider, status = 'queued', completed_steps = 0, error_message = NULL
+                WHERE desktop_jobs.status IN ('ready', 'failed') AND desktop_jobs.request_key <> excluded.request_key
+                """,
+                (session_id, pet_id, job_id, request_key, species, provider),
+            )
+            row = self._conn.execute(
+                "SELECT * FROM desktop_jobs WHERE session_id = ? AND pet_id = ?", (session_id, pet_id),
+            ).fetchone()
+        return dict(row)
+
+    def list_desktop_jobs(self, session_id: str | None = None) -> list[dict]:
+        """返回指定会话桌宠任务。未指定会话时返回服务重启后要恢复的任务。"""
+        with self._lock:
+            if session_id is None:
+                rows = self._conn.execute("SELECT * FROM desktop_jobs WHERE status IN ('queued', 'running')").fetchall()
+            else:
+                rows = self._conn.execute("SELECT * FROM desktop_jobs WHERE session_id = ?", (session_id,)).fetchall()
+        return [dict(row) for row in rows]
+
+    def update_desktop_job(self, job_id: str, status: str, completed_steps: int, error: str | None = None) -> None:
+        """按任务 ID 写入进度，状态 ready 时同时切换已发布版本。"""
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                UPDATE desktop_jobs SET status = ?, completed_steps = ?, error_message = ?,
+                    published_id = CASE WHEN ? = 'ready' THEN id ELSE published_id END
+                WHERE id = ?
+                """,
+                (status, completed_steps, error, status, job_id),
+            )
+
+    def delete_desktop_job(self, session_id: str, pet_id: str) -> None:
+        """清理会话中已删除宠物的桌宠任务。"""
+        with self._lock, self._conn:
+            self._conn.execute("DELETE FROM desktop_jobs WHERE session_id = ? AND pet_id = ?", (session_id, pet_id))
 
     def create_debug_run(
         self,

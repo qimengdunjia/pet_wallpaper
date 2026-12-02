@@ -1,8 +1,13 @@
-"""文件用途：在本机识别宠物照片并生成带透明通道的桌宠图像。"""
+"""文件用途：识别宠物照片、调度桌宠模型素材生成并发布透明图片和视频。"""
 
 from __future__ import annotations
 
+import asyncio
 import io
+import logging
+import shutil
+import subprocess
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from threading import Lock
@@ -10,7 +15,31 @@ from typing import Literal
 
 import cv2
 import numpy as np
-from PIL import Image, ImageOps
+from PIL import Image
+
+from .config import Settings
+from .db import DemoDatabase
+from .debug_runner import (
+    DESKTOP_CHROMA, ComfyUIImageParams, ComfyUIVideoParams, DebugRunner,
+    KlingImageParams, KlingVideoParams, PresetPromptRequest, build_preset_prompt,
+)
+from .media import AssetValidationError
+from .providers import ProviderError
+
+logger = logging.getLogger(__name__)
+
+# 素材用途、调试台预设、主参考图来源。拖动视频采用专用姿势图作为首尾帧。
+DESKTOP_STEPS = {
+    "still": ("desktop-idle", "source"),
+    "drag-pose": ("desktop-drag-pose", "still"),
+    "idle": ("desktop-idle-video", "still"),
+    "music": ("desktop-music", "still"),
+    "click": ("desktop-click", "still"),
+    "drag": ("desktop-drag", "drag-pose"),
+}
+DESKTOP_IMAGES = ("still", "drag-pose")
+DESKTOP_VIDEOS = ("idle", "music", "click", "drag")
+DESKTOP_PRESETS = {"cat": "猫咪", "dog": "狗狗", "bird": "鹦鹉"}
 
 
 class DesktopPetPhotoError(ValueError):
@@ -25,8 +54,8 @@ class PetDetection:
     box: tuple[int, int, int, int]  # 原图坐标，依次为左、上、右、下
 
 
-class DesktopPetRenderer:
-    """使用 NanoDet 识别宠物，并以识别框引导 GrabCut 提取桌宠前景。"""
+class DesktopPetRecognizer:
+    """使用指定的 NanoDet 模型识别参考照片中的宠物物种。"""
 
     _INPUT_SIZE = 416
     _SPECIES = {14: "bird", 15: "cat", 16: "dog"}  # NanoDet 的 COCO 零基类别编号
@@ -40,42 +69,6 @@ class DesktopPetRenderer:
         """识别 JPEG 照片中的猫、狗或鸟，返回物种与原图边界框。"""
         with Image.open(io.BytesIO(photo)) as image:
             return self._detect(cv2.cvtColor(np.asarray(image.convert("RGB")), cv2.COLOR_RGB2BGR))
-
-    def render(self, photo: bytes, expected_species: str) -> bytes:
-        """从 JPEG 照片提取档案物种对应的主体，返回裁切后的透明 PNG。"""
-        with Image.open(io.BytesIO(photo)) as image:
-            rgb = np.asarray(ImageOps.contain(image.convert("RGB"), (700, 700)))
-        bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
-        detection = self._detect(bgr)
-        if detection.species != expected_species:
-            raise DesktopPetPhotoError("照片中的宠物类型与所选档案不一致，请换一张照片")
-
-        left, top, right, bottom = detection.box
-        height, width = bgr.shape[:2]
-        pad = max(5, round(min(right - left, bottom - top) * 0.12))
-        x, y = max(0, left - pad), max(0, top - pad)
-        crop = bgr[y:min(height, bottom + pad), x:min(width, right + pad)]
-        # 给贴近照片边缘的宠物留一圈背景样本，且不裁掉检测框里的耳尖或脚。
-        crop = cv2.copyMakeBorder(crop, 4, 4, 4, 4, cv2.BORDER_REPLICATE)
-        rect = (left - x + 3, top - y + 3, right - left + 2, bottom - top + 2)
-        mask = np.zeros(crop.shape[:2], dtype=np.uint8)
-        cv2.grabCut(crop, mask, rect, np.zeros((1, 65)), np.zeros((1, 65)), 4, cv2.GC_INIT_WITH_RECT)
-        foreground = np.where((mask & 1) != 0, 255, 0).astype(np.uint8)
-        count, labels, stats, _ = cv2.connectedComponentsWithStats(foreground)
-        if count <= 1:
-            raise DesktopPetPhotoError("未能提取宠物主体，请换一张轮廓清晰的照片")
-        main = int(stats[1:, cv2.CC_STAT_AREA].argmax()) + 1
-        if stats[main, cv2.CC_STAT_AREA] < max(120, rect[2] * rect[3] * 0.16):
-            raise DesktopPetPhotoError("未能提取完整的宠物主体，请换一张轮廓清晰的照片")
-
-        alpha = cv2.GaussianBlur(np.where(labels == main, 255, 0).astype(np.uint8), (3, 3), 0)
-        rgba = Image.fromarray(cv2.cvtColor(crop, cv2.COLOR_BGR2RGB))
-        rgba.putalpha(Image.fromarray(alpha))
-        result = rgba.crop(rgba.getbbox())
-        result.thumbnail((540, 540), Image.Resampling.LANCZOS)
-        output = io.BytesIO()
-        result.save(output, format="PNG", optimize=True)
-        return output.getvalue()
 
     def _detect(self, bgr: np.ndarray) -> PetDetection:
         height, width = bgr.shape[:2]
@@ -126,3 +119,218 @@ class DesktopPetRenderer:
         if best is None:
             raise DesktopPetPhotoError("未识别到宠物，请换一张主体清晰的照片")
         return best
+
+
+def _ffmpeg(args: list[str]) -> bytes:
+    try:
+        result = subprocess.run(
+            ["ffmpeg", "-v", "error", "-nostdin", "-y", "-filter_threads", "2", *args],
+            capture_output=True, check=True, timeout=180,
+        )
+    except FileNotFoundError as exc:
+        raise AssetValidationError("服务器缺少 FFmpeg，无法处理桌宠透明素材") from exc
+    except (subprocess.SubprocessError, OSError) as exc:
+        logger.warning("桌宠色幕处理失败：%s", getattr(exc, "stderr", None) or type(exc).__name__)
+        raise AssetValidationError("桌宠透明素材处理失败") from exc
+    return result.stdout
+
+
+def _prepare_transparent(source: Path, target: Path, species: str) -> None:
+    """将模型成品转为统一尺寸的透明 PNG 或 VP9 WebM，并检查主体和透明边缘。"""
+    color = DESKTOP_CHROMA[species]
+    channel = "blue" if species == "bird" else "green"
+    filters = (
+        "scale=512:512:force_original_aspect_ratio=decrease:force_divisible_by=2,"
+        f"pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x{color},setsar=1,format=rgba,"
+        f"colorkey=0x{color}:0.22:0.13,despill=type={channel}"
+    )
+    temporary = target.with_suffix(f".part{target.suffix}")
+    args = ["-threads", "2", "-i", str(source), "-map", "0:v:0", "-vf", filters, "-an"]
+    try:
+        if target.suffix == ".png":
+            _ffmpeg([*args, "-frames:v", "1", "-threads", "1", str(temporary)])
+            with Image.open(temporary) as image:
+                alphas = np.asarray(image.getchannel("A").resize((32, 32)))[None, ...]
+        else:
+            _ffmpeg([
+                *args, "-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p", "-b:v", "0", "-crf", "28",
+                "-cpu-used", "4", "-threads", "2", str(temporary),
+            ])
+            # FFmpeg 的原生 VP9 解码器忽略 Alpha。用 libvpx 解码并抽取成片的透明度。
+            alpha_bytes = _ffmpeg([
+                "-c:v", "libvpx-vp9", "-i", str(temporary), "-vf", "alphaextract,fps=2,scale=32:32",
+                "-pix_fmt", "gray", "-threads", "1", "-f", "rawvideo", "-",
+            ])
+            alphas = np.frombuffer(alpha_bytes, dtype=np.uint8).reshape(-1, 32, 32)
+        border = np.concatenate((alphas[:, 0], alphas[:, -1], alphas[:, 1:-1, 0], alphas[:, 1:-1, -1]), axis=1)
+        if not len(alphas) or (np.mean(border < 64, axis=1) < 0.85).any() or (
+            np.mean(alphas > 200, axis=(1, 2)) < 0.03
+        ).any():
+            raise AssetValidationError("模型成品缺少可分离的宠物主体或纯色色幕")
+        temporary.replace(target)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+class DesktopPetGenerator:
+    """管理桌宠整套素材生成，复用持久化模型任务并在完整校验后一次发布。"""
+
+    def __init__(self, settings: Settings, db: DemoDatabase, runner: DebugRunner):
+        self.settings = settings
+        self.db = db
+        self.runner = runner
+        self.provider = "kling" if settings.provider == "kling" else "comfyui"
+        self.tasks: dict[str, asyncio.Task] = {}  # 本进程中每套素材只允许一个调度协程
+
+    def preset_source(self, species: str) -> bytes:
+        """读取指定物种的内置模型参考图，返回仅供模型使用的 JPEG 字节。"""
+        if species != "bird":
+            return (self.settings.assets_dir / "samples" / species / "sample-upload.jpg").read_bytes()
+        with Image.open(self.settings.assets_dir / "desktop-pets" / "bird.webp") as image:
+            rgba = image.convert("RGBA")
+            background = Image.new("RGB", rgba.size, "white")
+            background.paste(rgba, mask=rgba.getchannel("A"))
+            output = io.BytesIO()
+            background.save(output, format="JPEG", quality=95)
+        return output.getvalue()
+
+    def bundle_dir(self, session_id: str, pet_id: str, version: str) -> Path:
+        """按会话、宠物和任务版本定位独立目录，发布成品存于其 media 子目录。"""
+        return self.settings.data_dir / "desktop-pets" / session_id / pet_id / version
+
+    def start(self) -> None:
+        """恢复数据库中已接受的桌宠任务，无需参数。"""
+        for job in self.db.list_desktop_jobs():
+            self._enqueue(job)
+
+    async def close(self) -> None:
+        """停止本地调度，保留已落盘的生成进度供下次启动恢复。"""
+        for task in self.tasks.values():
+            task.cancel()
+        await asyncio.gather(*self.tasks.values(), return_exceptions=True)
+
+    def submit(self, session_id: str, pet: dict, source: bytes, request_key: str) -> dict:
+        """保存宠物参考照片并安排生成，返回会话下实际接受的任务。"""
+        job_id = uuid.uuid4().hex
+        folder = self.bundle_dir(session_id, pet["id"], job_id)
+        folder.mkdir(parents=True)
+        try:
+            (folder / "source.jpg").write_bytes(source)
+            job = self.db.submit_desktop_job(session_id, pet["id"], job_id, request_key, pet["species"], self.provider)
+        except Exception:
+            shutil.rmtree(folder, ignore_errors=True)
+            raise
+        if job["id"] != job_id:
+            shutil.rmtree(folder, ignore_errors=True)
+        self._enqueue(job)
+        return job
+
+    def _enqueue(self, job: dict) -> None:
+        job_id = job["id"]
+        if job["status"] not in {"queued", "running"} or job_id in self.tasks:
+            return
+        task = asyncio.create_task(self._generate(job))
+        self.tasks[job_id] = task
+        task.add_done_callback(lambda _: self.tasks.pop(job_id, None))
+
+    def remove(self, session_id: str, pet_id: str) -> None:
+        """清除已删除宠物的桌宠，正在执行的子任务收取结果后清理。"""
+        if any(
+            job["pet_id"] == pet_id and job["status"] in {"queued", "running"}
+            for job in self.db.list_desktop_jobs(session_id)
+        ):
+            return
+        self.db.delete_desktop_job(session_id, pet_id)
+        folder = self.settings.data_dir / "desktop-pets" / session_id
+        shutil.rmtree(folder / pet_id, ignore_errors=True)
+        (folder / f"{pet_id}.png").unlink(missing_ok=True)
+
+    def _profile_exists(self, job: dict) -> bool:
+        return (
+            job["pet_id"] == "default-dog" or job["pet_id"].startswith("preset-")
+            or self.db.get_pet(job["session_id"], job["pet_id"]) is not None
+        )
+
+    async def _generate(self, job: dict) -> None:
+        job_id = job["id"]
+        folder = self.bundle_dir(job["session_id"], job["pet_id"], job_id)
+        pending = folder / "pending"
+        media = folder / "media"
+        sources = {"source": folder / "source.jpg"}
+        completed = job["completed_steps"]
+        # 此命名空间含有冒号，用户会话解析器无法进入内部子任务历史。
+        internal_session = f"desktop:{job_id}"
+        error = None
+        try:
+            if not media.is_dir():
+                pending.mkdir(exist_ok=True)
+                for index, (slot, (preset, reference)) in enumerate(DESKTOP_STEPS.items()):
+                    if not self._profile_exists(job):
+                        # 重启后正在执行的子任务可能不是序列中的第一项。
+                        for child in self.db.list_debug_runs(internal_session):
+                            if child["status"] in {"queued", "running"}:
+                                await self.runner.wait_for_run(child["id"])
+                        break
+                    run_id = uuid.uuid5(uuid.NAMESPACE_URL, f"{internal_session}/{slot}").hex
+                    run = self.db.get_debug_run(internal_session, run_id)
+                    self.db.update_desktop_job(job_id, "running", completed)
+                    is_image = slot in DESKTOP_IMAGES
+                    if run is None:
+                        self._create_model_run(job, run_id, internal_session, preset, is_image, sources[reference])
+                    run = await self.runner.wait_for_run(run_id)
+                    if run["status"] != "ready" or not run["output_files"]:
+                        raise ProviderError(run["error_message"] or "模型任务未返回素材")
+                    source = self.runner.resolve_data_path(run["output_files"][0]["rel_path"])
+                    sources[slot] = source
+                    target = pending / f"{slot}{'.png' if is_image else '.webm'}"
+                    if not target.is_file():
+                        await asyncio.to_thread(_prepare_transparent, source, target, job["species"])
+                    completed = max(completed, index + 1)
+                else:
+                    pending.rename(media)
+            if media.is_dir() and self._profile_exists(job):
+                self.db.update_desktop_job(job_id, "ready", len(DESKTOP_STEPS))
+        except (ProviderError, AssetValidationError, ValueError) as exc:
+            error = str(exc)
+        except Exception:
+            logger.exception("桌宠生成任务 %s 发生异常", job_id)
+            error = "桌宠生成时发生内部错误"
+        if error is not None:
+            self.db.update_desktop_job(job_id, "failed", completed, error)
+        for run in self.db.list_debug_runs(internal_session):
+            self.db.delete_debug_run(internal_session, run["id"])
+            shutil.rmtree(self.settings.data_dir / "debug_runs" / run["id"], ignore_errors=True)
+        (folder / "source.jpg").unlink(missing_ok=True)
+        shutil.rmtree(pending, ignore_errors=True)
+        if not self._profile_exists(job):
+            self.db.delete_desktop_job(job["session_id"], job["pet_id"])
+            self.remove(job["session_id"], job["pet_id"])
+
+    def _create_model_run(
+        self, job: dict, run_id: str, internal_session: str, preset: str, is_image: bool, primary: Path,
+    ) -> None:
+        provider = job["provider"]
+        media_type = "image" if is_image else "video"
+        model = self.settings.kling_image_model if is_image else self.settings.kling_video_model
+        request = PresetPromptRequest(
+            provider=provider, media_type=media_type, preset=preset, species=job["species"], model_name=model,
+        )
+        template = build_preset_prompt(request, {})
+        params = {"prompt": template.get("source_prompt", template["prompt"]), **template["recommended_params"]}
+        if provider == "comfyui":
+            endpoint = self.settings.comfyui_base_url
+            param_model = ComfyUIImageParams if is_image else ComfyUIVideoParams
+            params["base_url"] = endpoint
+        else:
+            endpoint = self.settings.kling_base_url
+            param_model = KlingImageParams if is_image else KlingVideoParams
+            if is_image:
+                params["model_name"] = model
+            else:
+                params.update(model=model, duration=self.settings.kling_video_duration,
+                              resolution=self.settings.kling_video_resolution)
+        self.db.create_debug_run(
+            run_id=run_id, session_id=internal_session, provider=provider, media_type=media_type,
+            preset_label=template["preset_label"], endpoint=endpoint, params=param_model.model_validate(params).model_dump(),
+            input_files={"primary": {"rel_path": primary.relative_to(self.settings.data_dir).as_posix()}},
+        )

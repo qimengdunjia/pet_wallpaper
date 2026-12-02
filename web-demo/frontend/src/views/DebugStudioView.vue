@@ -74,6 +74,7 @@ const wallpaperVideoSlots = [
   { id: "right", label: "右侧" },
 ] as const;
 const desktopVideoSlots = [
+  { id: "desktop-idle-video", label: "待机动作" },
   { id: "desktop-music", label: "音乐播放" },
   { id: "desktop-click", label: "点击宠物" },
   { id: "desktop-drag", label: "拖动宠物" },

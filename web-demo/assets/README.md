@@ -25,5 +25,5 @@
 
 ## 桌宠素材
 
-- `desktop-pets/bird.webp` 是鹦鹉预设的透明素材。猫、狗预设复用 `decoration/` 中的透明图。
-- `desktop-pets/nanodet.onnx` 是本机识别模型，来自 [OpenCV Zoo NanoDet](https://github.com/opencv/opencv_zoo/tree/main/models/object_detection_nanodet)，随附 [Apache 2.0 许可证](desktop-pets/LICENSE-NanoDet)。桌宠生成用 OpenCV 提取透明主体，浏览器用同一素材演示四类动作。
+- `desktop-pets/bird.webp` 为鹦鹉预设的模型参考图。猫、狗预设使用相应的 `samples/<物种>/sample-upload.jpg` 作为参考。首次在网页上生成预设后，同会话可以再次放置这套成品。
+- `desktop-pets/nanodet.onnx` 用于识别自定义桌宠的参考照片，来自 [OpenCV Zoo NanoDet](https://github.com/opencv/opencv_zoo/tree/main/models/object_detection_nanodet)，随附 [Apache 2.0 许可证](desktop-pets/LICENSE-NanoDet)。桌宠成品包含模型生成的待机图、拖动姿势图以及待机、音乐、点击和拖动四段视频。
