@@ -7,8 +7,10 @@ const props = defineProps<{
   names: string[];
   activeNote?: string; // 当前场景使用其他供应商时，说明默认值的生效条件。
   debugOnly?: boolean; // 调试默认值使用独立的按钮文案。
+  customized?: boolean; // 当前是否已保存过覆盖代码内置默认的自定义值。
   busy: boolean;
   save: (name?: string) => Promise<boolean>;
+  reset?: () => Promise<boolean>;
 }>();
 const emit = defineEmits<{
   choose: [name: string];
@@ -41,6 +43,15 @@ async function saveNamed() {
 async function saveActive() {
   if (await props.save()) selectedName.value = "";
 }
+
+/** 清除当前区域的自定义默认覆盖，恢复代码内置默认值。 */
+async function resetActive() {
+  if (!props.reset || props.busy) return;
+  if (await props.reset()) {
+    selectedName.value = "";
+    naming.value = false;
+  }
+}
 </script>
 
 <template>
@@ -58,6 +69,16 @@ async function saveActive() {
     <button type="button" :disabled="busy" @click="saveActive">
       保存为{{ debugOnly ? "默认" : "生效" }}{{ label }}
     </button>
+    <button
+      v-if="customized && reset"
+      type="button"
+      class="reset-btn"
+      :disabled="busy"
+      @click="resetActive"
+    >
+      恢复默认{{ label }}
+    </button>
+    <span v-if="customized" class="custom-badge">已自定义</span>
     <button v-if="!naming" type="button" :disabled="busy" @click="openName">
       另存{{ label }}
     </button>
@@ -108,6 +129,22 @@ async function saveActive() {
 .option-actions :disabled {
   cursor: default;
   opacity: 0.55;
+}
+.reset-btn {
+  border-color: #f0c9c9;
+  background: #fff6f6;
+  color: #a63434;
+}
+.reset-btn:hover:not(:disabled) {
+  background: #fdeaea;
+}
+.custom-badge {
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: #fff4db;
+  color: #8a5a00;
+  font-size: 12px;
+  font-weight: 500;
 }
 .active-note {
   color: var(--text-secondary);

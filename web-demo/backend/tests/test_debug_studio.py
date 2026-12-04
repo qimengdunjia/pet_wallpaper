@@ -1074,3 +1074,49 @@ def test_desktop_image_presets_enforce_identity_fidelity_and_chroma_key(species:
                 has_secondary=False,
                 run_id="desktop-img-check",
             )
+
+
+def test_generation_options_diff_storage_reset_and_accessory_sync(tmp_path: Path):
+    """验证差异保存不锁死内置默认值、提示词与参数可独立恢复默认，且待机图查询支持配饰同步。"""
+    app = create_app(_build_test_settings(tmp_path))
+    with TestClient(app) as client:
+        headers = {"Authorization": f"Bearer {_unlock(client)}"}
+        route = "/api/debug/generation-options"
+        target = {"provider": "comfyui", "media_type": "image", "preset": "idle", "species": "multi"}
+
+        initial = client.post(route, headers=headers, json=target).json()
+        assert initial["custom_prompt"] is False
+        assert initial["custom_params"] is False
+
+        # 未修改内置提示词与参数直接保存时，不写入自定义覆盖，也不锁死后续代码更新。
+        unchanged_prompt = client.put(route, headers=headers, json={**target, "prompt": initial["prompt"]}).json()
+        unchanged_params = client.put(route, headers=headers, json={**target, "params": initial["params"]}).json()
+        assert unchanged_prompt["custom_prompt"] is False
+        assert unchanged_params["custom_params"] is False
+
+        # 带配饰查询多宠待机图时，返回对应配饰提示词和标签。
+        with_acc = client.post(route, headers=headers, json={**target, "accessory": "bow-tie"}).json()
+        assert with_acc["label"].endswith("蝴蝶结")
+        assert "<Picture 2>" in with_acc["prompt"] and "蝴蝶结" in with_acc["prompt"]
+
+        # 分别保存自定义提示词和自定义参数后，仅修改项计入自定义状态，并可独立重置。
+        saved_p = client.put(route, headers=headers, json={**target, "prompt": "<Picture 1> 自定义多宠待机提示词"}).json()
+        assert saved_p["custom_prompt"] is True and saved_p["custom_params"] is False
+        saved_both = client.put(route, headers=headers, json={**target, "params": {"steps": 12}}).json()
+        assert saved_both["custom_prompt"] is True and saved_both["custom_params"] is True
+        assert saved_both["params"]["steps"] == 12
+        assert app.state.db.get_generation_presets("comfyui", "multi")["idle"] == {
+            "prompt": "<Picture 1> 自定义多宠待机提示词",
+            "background": "blue",
+            "steps": 12,
+        }
+
+        reset_p = client.post(f"{route}/reset", headers=headers, json={**target, "kind": "prompt", "accessory": "glasses"}).json()
+        assert reset_p["custom_prompt"] is False and reset_p["custom_params"] is True
+        assert reset_p["params"]["steps"] == 12
+        assert "墨镜" in reset_p["prompt"]
+
+        reset_all = client.post(f"{route}/reset", headers=headers, json={**target, "kind": "params"}).json()
+        assert reset_all["custom_prompt"] is False and reset_all["custom_params"] is False
+        assert reset_all["params"]["steps"] == initial["params"]["steps"]
+        assert "idle" not in app.state.db.get_generation_presets("comfyui", "multi")

@@ -590,4 +590,82 @@ describe("DebugStudioView", () => {
     expect(systemState.settingsReturnRoute).toBe("home");
     dock.unmount();
   });
+
+  it("显示自定义状态并支持独立恢复默认提示词/参数，且选择预置配饰时同步待机图提示词", async () => {
+    systemState.settingsToken = "tok-reset";
+    let customPrompt: string | null = "旧的自定义提示词";
+    let customSteps: number | null = 12;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/api/debug/meta") return Response.json(mockMeta);
+      if (url === "/api/debug/runs") return Response.json({ runs: [] });
+      if (url.startsWith("/api/debug/comfyui/info")) return Response.json({ online: false });
+      if (url === "/api/debug/generation-options/reset" && init?.method === "POST") {
+        const body = JSON.parse(String(init.body)) as { kind: "prompt" | "params"; accessory?: string };
+        if (body.kind === "prompt") customPrompt = null;
+        else customSteps = null;
+        const prompt = customPrompt ?? (body.accessory ? `内置待机+${body.accessory}` : "内置默认多宠提示词");
+        return Response.json({
+          prompt,
+          source_prompt: prompt,
+          params: { ...mockMeta.comfyui.image_defaults, steps: customSteps ?? 6 },
+          named: { prompt: {}, params: {} },
+          label: body.accessory ? `待机图 · 多宠 · ${body.accessory}` : "待机图 · 多宠",
+          custom_prompt: customPrompt !== null,
+          custom_params: customSteps !== null,
+        });
+      }
+      if (url === "/api/debug/generation-options") {
+        const body = JSON.parse(String(init?.body || "{}")) as { accessory?: string };
+        const prompt = customPrompt ?? (body.accessory ? `内置待机+${body.accessory}` : "内置默认多宠提示词");
+        return Response.json({
+          prompt,
+          source_prompt: prompt,
+          params: { ...mockMeta.comfyui.image_defaults, steps: customSteps ?? 6 },
+          named: { prompt: {}, params: {} },
+          label: body.accessory ? `待机图 · 多宠 · ${body.accessory}` : "待机图 · 多宠",
+          custom_prompt: customPrompt !== null,
+          custom_params: customSteps !== null,
+        });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const wrapper = mount(DebugStudioView);
+    try {
+      await flushPromises();
+      const prompt = () => wrapper.get<HTMLTextAreaElement>('[data-testid="debug-prompt-textarea"]');
+      const steps = () => wrapper.get<HTMLInputElement>('[data-testid="comfy-img-steps"]');
+      const button = (label: string) => wrapper.findAll("button").find((item) => item.text() === label);
+
+      expect(prompt().element.value).toBe("旧的自定义提示词");
+      expect(steps().element.value).toBe("12");
+      expect(button("恢复默认提示词")?.exists()).toBe(true);
+      expect(button("恢复默认参数")?.exists()).toBe(true);
+
+      await button("恢复默认提示词")!.trigger("click");
+      await flushPromises();
+      expect(prompt().element.value).toBe("内置默认多宠提示词");
+      expect(button("恢复默认提示词")).toBeUndefined();
+      expect(button("恢复默认参数")?.exists()).toBe(true);
+
+      await wrapper.get('[aria-label="快捷选择第二参考图"]').setValue("accessory:bow-tie");
+      await flushPromises();
+      expect(prompt().element.value).toBe("内置待机+bow-tie");
+
+      // 手动编辑后不再被配饰切换覆盖
+      await prompt().setValue("手工编辑提示词");
+      await wrapper.get('[aria-label="快捷选择第二参考图"]').setValue("");
+      await flushPromises();
+      expect(prompt().element.value).toBe("手工编辑提示词");
+
+      await button("恢复默认参数")!.trigger("click");
+      await flushPromises();
+      expect(steps().element.value).toBe("6");
+      expect(button("恢复默认参数")).toBeUndefined();
+    } finally {
+      wrapper.unmount();
+      vi.unstubAllGlobals();
+    }
+  });
 });

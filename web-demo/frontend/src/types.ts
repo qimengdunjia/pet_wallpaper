@@ -355,6 +355,8 @@ export interface GenerationOptions {
   source_prompt: string; // 供应商格式化前的原文。
   params: Record<string, unknown>;
   label: string;
+  custom_prompt?: boolean;
+  custom_params?: boolean;
   named: {
     prompt: Record<string, string>;
     params: Record<string, Record<string, unknown>>;

@@ -39,6 +39,7 @@ from .config import KlingImageModel, KlingVideoModel, KlingVideoResolution, Sett
 from .db import DemoDatabase
 from .decoration import (
     ACCESSORY_NAMES,
+    Accessory,
     BACKGROUND_NAMES,
     BACKGROUNDS,
     PORTRAIT_IMAGE_SIZE,
@@ -460,6 +461,18 @@ class GenerationOptionsTarget(BaseModel):
         return self
 
 
+class GenerationOptionsQuery(GenerationOptionsTarget):
+    """查询指定用途的生成设置，待机图可附带当前选用的预置配饰。"""
+
+    accessory: Accessory = "none"
+
+
+class ResetGenerationOptionRequest(GenerationOptionsQuery):
+    """按提示词或参数单独重置已保存的默认设置，恢复代码内置默认。"""
+
+    kind: Literal["prompt", "params"]
+
+
 class PresetPromptRequest(GenerationOptionsTarget):
     """为壁纸与桌宠构造指定供应商的内置源模板。"""
 
@@ -801,9 +814,10 @@ def build_preset_prompt(
 
 
 def build_generation_options(
-    target: GenerationOptionsTarget, settings: Settings, defaults: dict, saved: dict,
+    target: GenerationOptionsTarget, settings: Settings, defaults: dict, saved: dict, *,
+    accessory: Accessory = "none",
 ) -> dict[str, Any]:
-    """合并指定用途的内置设置与已保存字段，返回编辑用提示词、原文及参数。"""
+    """合并指定用途的内置设置与已保存字段，返回编辑用提示词、原文、参数及自定义状态。"""
     is_image = target.media_type == "image"
     background = saved.get("background", "blue")
     initial = {}
@@ -818,11 +832,20 @@ def build_generation_options(
     model_name = saved.get("model_name", initial.get("model_name")) if is_image else saved.get("model", initial.get("model"))
     template = build_preset_prompt(PresetPromptRequest(
         **target.model_dump(include={"provider", "species", "media_type", "preset"}),
-        model_name=model_name, background=background,
+        model_name=model_name, background=background, accessory=accessory,
     ), defaults)
-    source = saved.get("prompt", template.get("source_prompt", template["prompt"]))
-    if target.preset == "idle" and target.species != "multi":
-        source = render_saved_idle_prompt(source, background)
+    has_saved_prompt = "prompt" in saved
+    has_saved_params = any(key not in {"prompt", "background"} for key in saved)
+    source = saved["prompt"] if has_saved_prompt else template.get("source_prompt", template["prompt"])
+    if has_saved_prompt and target.preset == "idle":
+        refs = (
+            (KLING_IMAGE_4_REFS if model_name == "kling-4.0" else KLING_IMAGE_REFS)
+            if target.provider == "kling"
+            else ("<Picture 1>", "<Picture 2>")
+        )
+        source = render_saved_idle_prompt(
+            source, background, accessory, image_refs=refs, apply_decoration=accessory != "none",
+        )
 
     overrides = {key: value for key, value in saved.items() if key not in {"prompt", "background"}}
     automatic_seed = (
@@ -843,7 +866,64 @@ def build_generation_options(
             prompt=source, media_type=target.media_type, model_name=model_name,
             last_frame_mode=options.get("last_frame_mode", "same"),
         ).formatted()
-    return {"prompt": prompt, "source_prompt": source, "params": options, "label": template["preset_label"]}
+    return {
+        "prompt": prompt,
+        "source_prompt": source,
+        "params": options,
+        "label": template["preset_label"],
+        "custom_prompt": has_saved_prompt,
+        "custom_params": has_saved_params,
+    }
+
+
+def apply_generation_option_update(
+    body: SaveGenerationOptionRequest, settings: Settings, defaults: dict, saved: dict,
+) -> dict:
+    """将提示词或参数保存请求合入预设快照，仅保留与代码内置默认不同的差异项。"""
+    builtin = build_generation_options(body, settings, defaults, {})
+    current = build_generation_options(body, settings, defaults, saved)
+    is_multi = body.species == "multi"
+    if body.prompt is not None:
+        background = saved.get("background", "blue")
+        color = f"{BACKGROUNDS[background]}（{BACKGROUND_NAMES[background]}）"
+        stored_prompt = body.prompt.replace(color, "{{BACKGROUND}}") if body.preset == "idle" else body.prompt
+        builtin_prompt = (
+            builtin["source_prompt"].replace(color, "{{BACKGROUND}}")
+            if body.preset == "idle"
+            else builtin["source_prompt"]
+        )
+        if not is_multi:
+            validate_active_generation_prompt(body, {**current["params"], "prompt": stored_prompt})
+        next_saved = {key: value for key, value in saved.items() if key not in {"prompt", "background"}}
+        if stored_prompt != builtin_prompt:
+            next_saved["prompt"] = stored_prompt
+            if body.preset == "idle":
+                next_saved["background"] = background
+        return next_saved
+
+    params = body.parameters(
+        {**current["params"], **body.params, "prompt": current["source_prompt"]},
+        active=not is_multi,
+    )
+    kept_prompt = {key: saved[key] for key in ("prompt", "background") if key in saved}
+    diff_params = {
+        key: value for key, value in params.items()
+        if value != builtin["params"].get(key)
+    }
+    next_saved = {**kept_prompt, **diff_params}
+    if not is_multi:
+        updated = build_generation_options(body, settings, defaults, next_saved)
+        validate_active_generation_prompt(
+            body, {**updated["params"], "prompt": next_saved.get("prompt", updated["source_prompt"])},
+        )
+    return next_saved
+
+
+def reset_generation_option_state(saved: dict, kind: Literal["prompt", "params"]) -> dict:
+    """移除已保存的提示词或参数覆盖，保留另一项的自定义内容。"""
+    if kind == "prompt":
+        return {key: value for key, value in saved.items() if key not in {"prompt", "background"}}
+    return {key: value for key, value in saved.items() if key in {"prompt", "background"}}
 
 
 def build_debug_meta(settings: Settings, current_generation_settings: dict) -> dict[str, Any]:

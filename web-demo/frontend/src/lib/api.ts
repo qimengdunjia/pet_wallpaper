@@ -272,11 +272,30 @@ type GenerationOptionsTarget = {
 };
 
 /** 读取指定选择的默认提示词、参数以及命名项。 */
-export function fetchGenerationOptions(token: string, input: GenerationOptionsTarget): Promise<GenerationOptions> {
+export function fetchGenerationOptions(
+  token: string,
+  input: GenerationOptionsTarget & { accessory?: import("@/types").DecorationAccessory },
+): Promise<GenerationOptions> {
+  const { accessory, ...target } = input;
+  const payload = accessory && accessory !== "none" ? { ...target, accessory } : target;
   return requestJson<GenerationOptions>("/api/debug/generation-options", {
     method: "POST",
     headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
-    body: JSON.stringify(input),
+    body: JSON.stringify(payload),
+  });
+}
+
+/** 清除已保存的默认提示词或参数覆盖，恢复代码内置默认。 */
+export function resetGenerationOption(
+  token: string,
+  input: GenerationOptionsTarget & { kind: "prompt" | "params"; accessory?: import("@/types").DecorationAccessory },
+): Promise<GenerationOptions> {
+  const { accessory, ...rest } = input;
+  const payload = accessory && accessory !== "none" ? { ...rest, accessory } : rest;
+  return requestJson<GenerationOptions>("/api/debug/generation-options/reset", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+    body: JSON.stringify(payload),
   });
 }
 

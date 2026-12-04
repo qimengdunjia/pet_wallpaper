@@ -14,6 +14,7 @@ import {
   fetchDebugRun,
   fetchDebugRuns,
   inspectDebugComfyUI,
+  resetGenerationOption,
   saveGenerationOption,
   setProductionProvider,
   submitDebugRun,
@@ -25,6 +26,7 @@ import type {
   ComfyUIImageParams,
   ComfyUIInfoResponse,
   ComfyUIVideoParams,
+  DecorationAccessory,
   DebugMediaOutput,
   DebugMediaType,
   DebugMeta,
@@ -244,6 +246,14 @@ const activeOptionNote = computed(() => !isMulti.value && productionProvider.val
   ? `${isDesktop.value ? "桌宠" : "网页壁纸"}使用 ${providerName.value} 时生效`
   : "");
 const isDragVideo = computed(() => isDesktop.value && desktopPreset.value === "desktop-drag");
+const ACCESSORY_IDS = new Set<DecorationAccessory>(["bow-tie", "bandana", "glasses", "santa-hat"]);
+const selectedAccessory = computed<DecorationAccessory>(() => {
+  if (isDesktop.value || mediaType.value !== "image" || imagePresetKind.value !== "idle") return "none";
+  const source = imageSecondary.value.source;
+  if (!source?.startsWith("accessory:")) return "none";
+  const id = source.slice("accessory:".length) as DecorationAccessory;
+  return ACCESSORY_IDS.has(id) ? id : "none";
+});
 const klingTailMode = computed(() => isDragVideo.value ? "same" : klingVideo.value.last_frame_mode);
 const activePresetLabel = computed(() => draft.value.presetLabels[`${provider.value}:${mediaType.value}`] || "");
 const referenceSamples = computed(() => (meta.value?.samples ?? [])
@@ -593,6 +603,7 @@ function selectSavedOption(kind: "prompt" | "params", name: string) {
 async function loadGenerationOptions() {
   const token = systemState.settingsToken;
   const target = presetTarget.value;
+  const accessory = selectedAccessory.value;
   const epoch = ++optionsEpoch;
   generationOptions.value = null;
   saveErrors.prompt = "";
@@ -605,10 +616,13 @@ async function loadGenerationOptions() {
   loadingOptions.value = true;
   submitError.value = "";
   try {
-    const options = await fetchGenerationOptions(token, target);
+    const options = await fetchGenerationOptions(token, { ...target, accessory });
     if (!studioActive || epoch !== optionsEpoch || target !== presetTarget.value) return;
     generationOptions.value = options;
-    if (restoredTarget === target) return;
+    if (restoredTarget === target) {
+      restoredTarget = undefined;
+      return;
+    }
     displayParameters(options.params);
     displayPrompt(options.prompt, options.source_prompt);
     if (pendingVideoTailTarget === target) {
@@ -628,6 +642,28 @@ async function loadGenerationOptions() {
     }
   } finally {
     if (epoch === optionsEpoch) loadingOptions.value = false;
+  }
+}
+
+async function syncAccessoryPrompt() {
+  const token = systemState.settingsToken;
+  const target = presetTarget.value;
+  const accessory = selectedAccessory.value;
+  if (!token || !isUnlocked.value || loadingOptions.value) return;
+  if (loadedPrompt.value?.prompt !== activePrompt.value) return;
+  const epoch = ++optionsEpoch;
+  try {
+    const options = await fetchGenerationOptions(token, { ...target, accessory });
+    if (!studioActive || epoch !== optionsEpoch || target !== presetTarget.value || accessory !== selectedAccessory.value) {
+      return;
+    }
+    generationOptions.value = options;
+    if (loadedPrompt.value?.prompt === activePrompt.value) {
+      displayPrompt(options.prompt, options.source_prompt);
+    }
+    draft.value.presetLabels[`${target.provider}:${target.media_type}`] = options.label;
+  } catch (err) {
+    handleAuthExpired(err);
   }
 }
 
@@ -745,6 +781,38 @@ async function handleSaveOption(kind: "prompt" | "params", name?: string) {
   } catch (err) {
     if (!handleAuthExpired(err) && target === presetTarget.value) {
       saveErrors[kind] = err instanceof Error ? err.message : "保存失败";
+    }
+    return false;
+  } finally {
+    savingOption.value = false;
+  }
+}
+
+async function handleResetOption(kind: "prompt" | "params") {
+  const token = systemState.settingsToken;
+  if (!token || optionsBusy.value) return false;
+  const target = presetTarget.value;
+  const accessory = selectedAccessory.value;
+  saveErrors[kind] = "";
+  savingOption.value = true;
+  try {
+    const options = await resetGenerationOption(token, { ...target, kind, accessory });
+    if (target === presetTarget.value && studioActive) {
+      restoredTarget = undefined;
+      generationOptions.value = options;
+      if (kind === "prompt") {
+        displayPrompt(options.prompt, options.source_prompt);
+        draft.value.presetLabels[`${target.provider}:${target.media_type}`] = options.label;
+      } else {
+        displayParameters(options.params);
+        await syncKlingPrompt();
+      }
+    }
+    showToast(kind === "prompt" ? "已恢复内置默认提示词" : "已恢复内置默认参数", "success");
+    return true;
+  } catch (err) {
+    if (!handleAuthExpired(err) && target === presetTarget.value) {
+      saveErrors[kind] = err instanceof Error ? err.message : "恢复默认失败";
     }
     return false;
   } finally {
@@ -930,6 +998,7 @@ function restoreRunToForm(run: DebugRun) {
   }
   restoredTarget = legacyDrag ? undefined : presetTarget.value;
   displayPrompt("");
+  loadedPrompt.value = null;
   draft.value.presetLabels[`${run.provider}:${run.media_type}`] = run.preset_label || "";
   const p = run.params || {};
 
@@ -1066,6 +1135,9 @@ async function syncKlingPrompt() {
 }
 
 watch([presetTarget, isUnlocked], () => { void loadGenerationOptions(); });
+watch(selectedAccessory, (next, prev) => {
+  if (next !== prev) void syncAccessoryPrompt();
+});
 watch(
   () => [klingImage.value.model_name, klingVideo.value.model, klingTailMode.value,
     klingImage.value.auto_format_prompt, klingVideo.value.auto_format_prompt],
@@ -1557,8 +1629,10 @@ onBeforeUnmount(() => {
               :names="Object.keys(generationOptions?.named.prompt ?? {})"
               :active-note="activeOptionNote"
               :debug-only="isMulti"
+              :customized="Boolean(generationOptions?.custom_prompt)"
               :busy="optionsBusy"
               :save="(name) => handleSaveOption('prompt', name)"
+              :reset="() => handleResetOption('prompt')"
               @choose="selectSavedOption('prompt', $event)"
             />
             <p v-if="saveErrors.prompt" class="error-text" role="alert">{{ saveErrors.prompt }}</p>
@@ -1966,8 +2040,10 @@ onBeforeUnmount(() => {
               :names="Object.keys(generationOptions?.named.params ?? {})"
               :active-note="activeOptionNote"
               :debug-only="isMulti"
+              :customized="Boolean(generationOptions?.custom_params)"
               :busy="optionsBusy"
               :save="(name) => handleSaveOption('params', name)"
+              :reset="() => handleResetOption('params')"
               @choose="selectSavedOption('params', $event)"
             />
             <p v-if="saveErrors.params" class="error-text" role="alert">{{ saveErrors.params }}</p>

@@ -289,7 +289,7 @@ class DemoDatabase:
     def update_generation_options(
         self, provider: str, species: str, preset: str, update: Callable[[dict], dict],
     ) -> None:
-        """读取指定供应商、物种和用途的当前设置并应用 update，校验失败时回滚。"""
+        """读取指定供应商、物种和用途的当前设置并应用 update，结果为空时清理记录，校验失败时回滚。"""
         with self._lock, self._conn:
             self._conn.execute("BEGIN IMMEDIATE")
             row = self._conn.execute(
@@ -297,11 +297,17 @@ class DemoDatabase:
                 (provider, species, preset),
             ).fetchone()
             params = update(json.loads(row["params_json"]) if row else {})
-            self._conn.execute(
-                "INSERT INTO generation_presets VALUES (?, ?, ?, ?) "
-                "ON CONFLICT(provider, species, preset) DO UPDATE SET params_json = excluded.params_json",
-                (provider, species, preset, json.dumps(params, ensure_ascii=False)),
-            )
+            if not params:
+                self._conn.execute(
+                    "DELETE FROM generation_presets WHERE provider = ? AND species = ? AND preset = ?",
+                    (provider, species, preset),
+                )
+            else:
+                self._conn.execute(
+                    "INSERT INTO generation_presets VALUES (?, ?, ?, ?) "
+                    "ON CONFLICT(provider, species, preset) DO UPDATE SET params_json = excluded.params_json",
+                    (provider, species, preset, json.dumps(params, ensure_ascii=False)),
+                )
 
     def get_named_generation_options(self, provider: str, species: str, preset: str) -> dict:
         """返回指定供应商、物种和用途下分别命名的提示词和参数。"""

@@ -34,18 +34,21 @@ from .debug_runner import (
     KlingImageParams,
     KlingVideoParams,
     FormatGenerationPromptRequest,
+    GenerationOptionsQuery,
     GenerationOptionsTarget,
+    ResetGenerationOptionRequest,
     SaveGenerationOptionRequest,
+    apply_generation_option_update,
     build_debug_meta,
     build_generation_options,
+    reset_generation_option_state,
     save_uploaded_debug_image,
     validate_debug_prompt,
     validate_debug_species,
     validate_http_endpoint,
-    validate_active_generation_prompt,
 )
 from .decoration import (
-    BACKGROUNDS, BACKGROUND_NAMES, THUMBNAILS, Accessory, Background, Decoration,
+    BACKGROUNDS, THUMBNAILS, Accessory, Background, Decoration,
     compose_decoration, styled_video_prompt,
 )
 from .desktop_pet import (
@@ -486,12 +489,12 @@ def create_app(
         }
 
     @app.post("/api/debug/generation-options")
-    def get_debug_generation_options(body: GenerationOptionsTarget, authorization: str = Header(default="")):
+    def get_debug_generation_options(body: GenerationOptionsQuery, authorization: str = Header(default="")):
         """返回当前选择的壁纸或桌宠默认值，以及独立保存的命名项。"""
         require_settings_token(authorization)
         saved = db.get_generation_presets(body.provider, body.species).get(body.preset, {})
         return {
-            **build_generation_options(body, config, default_generation, saved),
+            **build_generation_options(body, config, default_generation, saved, accessory=body.accessory),
             "named": db.get_named_generation_options(body.provider, body.species, body.preset),
         }
 
@@ -503,39 +506,14 @@ def create_app(
 
     @app.put("/api/debug/generation-options")
     def save_debug_generation_option(body: SaveGenerationOptionRequest, authorization: str = Header(default="")):
-        """分别持久化提示词和参数，命名项仅供调试台选用。"""
+        """分别持久化提示词和参数差异项，命名项仅供调试台选用。"""
         require_settings_token(authorization)
-
-        def update_active(saved: dict) -> dict:
-            current = build_generation_options(body, config, default_generation, saved)
-            if body.species == "multi":
-                # 多宠调试默认值沿用调试参数校验，提示词随实际参考图在提交时校验。
-                if body.prompt is not None:
-                    return {**saved, "prompt": body.prompt}
-                params = body.parameters({**current["params"], **body.params, "prompt": current["source_prompt"]},
-                                         active=False)
-                return {**saved, **params}
-            if body.prompt is not None:
-                options = {**saved, "prompt": body.prompt}
-                if body.preset == "idle":
-                    background = saved.get("background", "blue")
-                    color = f"{BACKGROUNDS[background]}（{BACKGROUND_NAMES[background]}）"
-                    options.update(background=background, prompt=body.prompt.replace(color, "{{BACKGROUND}}"))
-                # 校验模板时保留背景占位符，按用户的颜色与配饰逐一渲染。
-                validate_active_generation_prompt(body, {**current["params"], "prompt": options["prompt"]})
-            else:
-                params = body.parameters({**current["params"], **body.params, "prompt": current["source_prompt"]},
-                                         active=True)
-                options = {**{key: saved[key] for key in ("prompt", "background") if key in saved}, **params}
-                updated = build_generation_options(body, config, default_generation, options)
-                validate_active_generation_prompt(
-                    body, {**updated["params"], "prompt": options.get("prompt", updated["source_prompt"])},
-                )
-            return options
-
         try:
             if body.name is None:
-                db.update_generation_options(body.provider, body.species, body.preset, update_active)
+                db.update_generation_options(
+                    body.provider, body.species, body.preset,
+                    lambda saved: apply_generation_option_update(body, config, default_generation, saved),
+                )
             else:
                 kind = "prompt" if body.prompt is not None else "params"
                 value = body.prompt if kind == "prompt" else body.parameters({**body.params, "prompt": "调试参数"}, active=False)
@@ -544,7 +522,23 @@ def create_app(
             raise HTTPException(422, exc.errors()[0]["msg"]) from exc
         except (ValueError, ProviderError) as exc:
             raise HTTPException(422, str(exc)) from exc
-        return get_debug_generation_options(body, authorization)
+        return get_debug_generation_options(
+            GenerationOptionsQuery(**body.model_dump(include={"provider", "media_type", "preset", "species", "accessory"})),
+            authorization,
+        )
+
+    @app.post("/api/debug/generation-options/reset")
+    def reset_debug_generation_option(body: ResetGenerationOptionRequest, authorization: str = Header(default="")):
+        """清除已保存的默认提示词或参数覆盖，恢复代码内置默认。"""
+        require_settings_token(authorization)
+        db.update_generation_options(
+            body.provider, body.species, body.preset,
+            lambda saved: reset_generation_option_state(saved, body.kind),
+        )
+        return get_debug_generation_options(
+            GenerationOptionsQuery(**body.model_dump(include={"provider", "media_type", "preset", "species", "accessory"})),
+            authorization,
+        )
 
     @app.get("/api/debug/comfyui/info")
     async def get_debug_comfyui_info(base_url: str = "", authorization: str = Header(default="")):

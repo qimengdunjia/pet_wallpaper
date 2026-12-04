@@ -324,8 +324,11 @@ def render_saved_idle_prompt(
     else:
         name, position, detail = ACCESSORY_PROMPTS[accessory]
         # 复用无配饰预设时，替换预设的固定禁令，让本次选择的配饰生效。
-        prompt = prompt.replace("动物不佩戴任何装饰物。", "").replace(
-            "不要给动物穿衣或佩戴任何饰品，", f"除{name}外，不要给动物穿衣或佩戴其他饰品，",
+        prompt = (
+            prompt.replace("动物不佩戴任何装饰物。", "")
+            .replace("4）所有宠物均不佩戴任何装饰物。", "")
+            .replace("不要给动物穿衣或佩戴任何饰品，", f"除{name}外，不要给动物穿衣或佩戴其他饰品，")
+            .replace("不要给任何宠物穿衣或佩戴任何饰品，", f"除{name}外，不要给宠物穿衣或佩戴其他饰品，")
         )
         rule += f"{image_refs[1]} 为{name}参考图，保留{name}的原有外形与色调，{detail}{position}。"
     return f"{prompt}\n\n{rule}"
