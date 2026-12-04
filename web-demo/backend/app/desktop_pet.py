@@ -21,8 +21,7 @@ from PIL import Image
 from .config import Settings
 from .db import DemoDatabase
 from .debug_runner import (
-    DESKTOP_CHROMA, DESKTOP_VIDEO_SIZE, ComfyUIImageParams, ComfyUIVideoParams, DebugRunner,
-    KlingImageParams, KlingVideoParams, PresetPromptRequest, build_preset_prompt,
+    DESKTOP_CHROMA, DESKTOP_VIDEO_SIZE, DebugRunner, GenerationOptionsTarget, build_generation_options,
 )
 from .media import AssetValidationError
 from .providers import ProviderError
@@ -318,29 +317,14 @@ class DesktopPetGenerator:
     ) -> None:
         provider = job["provider"]
         media_type = "image" if is_image else "video"
-        model = self.settings.kling_image_model if is_image else self.settings.kling_video_model
-        request = PresetPromptRequest(
-            provider=provider, media_type=media_type, preset=preset, species=job["species"], model_name=model,
-        )
-        template = build_preset_prompt(request, {})
-        params = {"prompt": template.get("source_prompt", template["prompt"])}
-        if provider == "comfyui":
-            endpoint = self.settings.comfyui_base_url
-            param_model = ComfyUIImageParams if is_image else ComfyUIVideoParams
-            params["base_url"] = endpoint
-        else:
-            endpoint = self.settings.kling_base_url
-            param_model = KlingImageParams if is_image else KlingVideoParams
-            if is_image:
-                params["model_name"] = model
-            else:
-                params.update(model=model, duration=self.settings.kling_video_duration,
-                              resolution=self.settings.kling_video_resolution)
-        params.update(template["recommended_params"])
+        target = GenerationOptionsTarget(provider=provider, media_type=media_type, preset=preset, species=job["species"])
         # 每个子任务读取整套生成开始时的设置快照。
-        params.update(json.loads(job.get("generation_presets_json") or "{}").get(preset, {}))
+        saved = json.loads(job.get("generation_presets_json") or "{}").get(preset, {})
+        options = build_generation_options(target, self.settings, {}, saved)
+        endpoint = self.settings.comfyui_base_url if provider == "comfyui" else self.settings.kling_base_url
         self.db.create_debug_run(
             run_id=run_id, session_id=internal_session, provider=provider, media_type=media_type,
-            preset_label=template["preset_label"], endpoint=endpoint, params=param_model.model_validate(params).model_dump(),
+            preset_label=options["label"], endpoint=endpoint,
+            params={**options["params"], "prompt": options["source_prompt"]},
             input_files={"primary": {"rel_path": primary.relative_to(self.settings.data_dir).as_posix()}},
         )

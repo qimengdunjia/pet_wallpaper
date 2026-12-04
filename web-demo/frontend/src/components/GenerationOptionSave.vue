@@ -5,8 +5,7 @@ import { nextTick, ref } from "vue";
 const props = defineProps<{
   label: string;
   names: string[];
-  allowActive: boolean;
-  activeNote?: string; // 当前壁纸使用其他供应商时，说明默认值的生效条件。
+  activeNote?: string; // 当前场景使用其他供应商时，说明默认值的生效条件。
   busy: boolean;
   save: (name?: string) => Promise<boolean>;
 }>();
@@ -37,7 +36,7 @@ async function saveNamed() {
   }
 }
 
-/** 将当前区域的内容设为壁纸默认值，成功后选中生效项。 */
+/** 将当前区域的内容设为对应生成用途的默认值，成功后选中生效项。 */
 async function saveActive() {
   if (await props.save()) selectedName.value = "";
 }
@@ -52,10 +51,10 @@ async function saveActive() {
       :disabled="busy"
       @change="emit('choose', selectedName)"
     >
-      <option value="">{{ allowActive ? `生效${label}` : `默认${label}` }}</option>
+      <option value="">生效{{ label }}</option>
       <option v-for="item in names" :key="item" :value="item">{{ item }}</option>
     </select>
-    <button v-if="allowActive" type="button" :disabled="busy" @click="saveActive">
+    <button type="button" :disabled="busy" @click="saveActive">
       保存为生效{{ label }}
     </button>
     <button v-if="!naming" type="button" :disabled="busy" @click="openName">

@@ -447,7 +447,7 @@ class GenerationOptionsTarget(BaseModel):
         if self.media_type != ("image" if self.preset in image_presets else "video"):
             raise ValueError("预设用途与媒体类型不匹配")
         if not self.preset.startswith("desktop-") and self.species == "bird":
-            raise ValueError("鸟类预设仅用于桌宠调试")
+            raise ValueError("鸟类预设仅用于桌宠")
         return self
 
 
@@ -477,7 +477,7 @@ class FormatGenerationPromptRequest(BaseModel):
 
 
 class SaveGenerationOptionRequest(GenerationOptionsTarget):
-    """保存一项提示词或参数，name 为空时写入壁纸生成的默认值。"""
+    """保存目标用途的提示词或参数，name 为空时写入对应场景的生成默认值。"""
 
     name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80)] | None = None
     prompt: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=50_000)] | None = None
@@ -485,11 +485,9 @@ class SaveGenerationOptionRequest(GenerationOptionsTarget):
 
     @model_validator(mode="after")
     def check_option(self) -> "SaveGenerationOptionRequest":
-        """要求提交一项内容，并限制默认设置的适用范围。"""
+        """确认提示词与参数只提交一项，返回校验后的请求。"""
         if (self.prompt is None) == (self.params is None):
             raise ValueError("请单独保存提示词或参数")
-        if self.name is None and self.preset.startswith("desktop-"):
-            raise ValueError("生效设置仅用于上传照片生成壁纸")
         return self
 
     def parameters(self, values: dict, *, active: bool) -> dict:
@@ -502,7 +500,7 @@ class SaveGenerationOptionRequest(GenerationOptionsTarget):
         params = model.model_validate(values)
         fields = {"prompt"}
         if active:
-            self._validate_wallpaper_parameters(params)
+            self._validate_active_parameters(params)
             fields.update({"base_url", "custom_workflow", "extra_payload", "extra_settings"})
         stored = params.model_dump(exclude=fields)
         if automatic_seed:
@@ -512,27 +510,27 @@ class SaveGenerationOptionRequest(GenerationOptionsTarget):
                 stored["seed"] = None
         return stored
 
-    def _validate_wallpaper_parameters(self, params: BaseModel) -> None:
-        """检查图片数量、参考帧和原始请求覆盖与壁纸生成流程兼容。"""
+    def _validate_active_parameters(self, params: BaseModel) -> None:
+        """校验 params 中的图片数量、参考帧及请求覆盖是否适用于实际生成流程。"""
         if isinstance(params, (ComfyUIImageParams, ComfyUIVideoParams)) and params.custom_workflow:
             raise ValueError("保存生效参数前请清空自定义 Workflow JSON")
         if isinstance(params, ComfyUIVideoParams):
             if not params.use_same_last_frame:
-                raise ValueError("壁纸视频需首尾帧使用同一张图")
+                raise ValueError("生效视频参数需首尾帧使用同一张图")
             if params.model_frames is not None and align_h3_video_frames(params.model_frames) != params.model_frames:
                 raise ValueError("模型帧数必须符合 17k+5，可留空自动对齐")
         if isinstance(params, KlingImageParams):
             if params.model_name not in get_args(KlingImageModel):
-                raise ValueError("请选择壁纸生成支持的可灵生图模型")
+                raise ValueError("请选择生成流程支持的可灵生图模型")
             if params.extra_payload:
                 raise ValueError("保存生效参数前请清空附加请求参数 JSON")
             if params.n != 1 or params.result_type != "single":
-                raise ValueError("壁纸图片需使用单图模式，生成数量为 1")
+                raise ValueError("生效图片参数需使用单图模式，生成数量为 1")
         if isinstance(params, KlingVideoParams):
             if params.model not in get_args(KlingVideoModel) or params.resolution not in get_args(KlingVideoResolution):
-                raise ValueError("请选择壁纸生成支持的可灵视频模型和分辨率")
+                raise ValueError("请选择生成流程支持的可灵视频模型和分辨率")
             if params.last_frame_mode != "same":
-                raise ValueError("壁纸视频需首尾帧使用同一张图")
+                raise ValueError("生效视频参数需首尾帧使用同一张图")
             if params.extra_settings:
                 raise ValueError("保存生效参数前请清空附加视频设置 JSON")
 
@@ -544,26 +542,25 @@ def generation_parameter_model(target: GenerationOptionsTarget):
     return KlingImageParams if target.media_type == "image" else KlingVideoParams
 
 
-def validate_wallpaper_prompt(target: GenerationOptionsTarget, values: dict) -> None:
-    """按选定参数校验壁纸提示词，覆盖用户选择背景和配饰时的可灵输入。"""
+def validate_active_generation_prompt(target: GenerationOptionsTarget, values: dict) -> None:
+    """按 target 和 values 校验实际生成提示词，壁纸另校验加入装扮约束后的文本。"""
     values = dict(values)
     if values.get("seed") is None:
         values.pop("seed", None)
     params = generation_parameter_model(target).model_validate(values)
-    prompt = params.prompt
-    if isinstance(params, (ComfyUIImageParams, KlingImageParams)):
-        validate_debug_prompt(params, has_secondary=False, run_id="wallpaper")
-        if isinstance(params, KlingImageParams) and target.preset == "idle":
-            refs = KLING_IMAGE_4_REFS if params.model_name == "kling-4.0" else KLING_IMAGE_REFS
-            for color in BACKGROUNDS:
-                for accessory in ACCESSORY_NAMES:
-                    styled = render_saved_idle_prompt(prompt, color, accessory, image_refs=refs, apply_decoration=True)
-                    validate_debug_prompt(params.model_copy(update={"prompt": styled}),
-                                          has_secondary=accessory != "none", run_id="wallpaper")
+    validate_debug_prompt(params, has_secondary=False, run_id="default")
+    if target.preset.startswith("desktop-"):
+        return
+    if isinstance(params, KlingImageParams) and target.preset == "idle":
+        refs = KLING_IMAGE_4_REFS if params.model_name == "kling-4.0" else KLING_IMAGE_REFS
+        for color in BACKGROUNDS:
+            for accessory in ACCESSORY_NAMES:
+                styled = render_saved_idle_prompt(params.prompt, color, accessory, image_refs=refs, apply_decoration=True)
+                validate_debug_prompt(params.model_copy(update={"prompt": styled}),
+                                      has_secondary=accessory != "none", run_id="default")
     elif isinstance(params, KlingVideoParams):
-        validate_debug_prompt(params, has_secondary=False, run_id="wallpaper")
-        validate_debug_prompt(params.model_copy(update={"prompt": styled_video_prompt(prompt)}),
-                              has_secondary=False, run_id="wallpaper")
+        validate_debug_prompt(params.model_copy(update={"prompt": styled_video_prompt(params.prompt)}),
+                              has_secondary=False, run_id="default")
 
 
 def _build_desktop_image_prompt(species: str, drag_pose: bool, reference: str) -> str:

@@ -436,8 +436,9 @@ describe("DebugStudioView", () => {
     }
   });
 
-  it("桌宠场景切换到拖动视频时自动同步 3 秒时长，切回其他槽位恢复 4 秒", async () => {
+  it("桌宠场景按动作回填并独立保存提示词和参数", async () => {
     systemState.settingsToken = "tok-desktop";
+    const saved: { prompt?: string; params?: Record<string, unknown> } = {};
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       if (url === "/api/debug/meta") return new Response(JSON.stringify(mockMeta), { status: 200 });
@@ -447,13 +448,26 @@ describe("DebugStudioView", () => {
         const body = JSON.parse(String(init?.body || "{}"));
         const isDrag = body.preset === "desktop-drag";
         const duration = isDrag ? 3 : 4;
+        const options = isDrag && body.provider === "comfyui" ? saved : {};
+        if (init?.method === "PUT") {
+          expect(body).toMatchObject({ provider: "comfyui", media_type: "video", species: "cat", preset: "desktop-drag" });
+          if (body.prompt) {
+            expect(body.params).toBeUndefined();
+            saved.prompt = body.prompt;
+          } else {
+            expect(body.params.prompt).toBeUndefined();
+            saved.params = body.params;
+          }
+        }
+        const prompt = options.prompt ?? `${body.provider}:${body.preset}:${duration}s`;
         return new Response(
           JSON.stringify({
-            prompt: `${body.provider}:${body.preset}:${duration}s`,
-            source_prompt: `${body.preset}:${duration}s`,
+            prompt,
+            source_prompt: prompt,
             params:
               body.provider === "comfyui"
-                ? { sample_width: 384, sample_height: 384, output_width: 384, output_height: 384, duration_seconds: duration }
+                ? { sample_width: 384, sample_height: 384, output_width: 384, output_height: 384,
+                    duration_seconds: duration, ...options.params }
                 : { duration },
             named: { prompt: {}, params: {} },
             label: isDrag ? "桌宠 · 拖动宠物 · 猫咪" : "桌宠 · 音乐播放 · 猫咪",
@@ -477,9 +491,24 @@ describe("DebugStudioView", () => {
       await wrapper.get('[data-testid="preset-desktop-drag"]').trigger("click");
       await flushPromises();
       expect((wrapper.get('[data-testid="comfy-vid-duration"]').element as HTMLInputElement).value).toBe("3");
+      const button = (label: string) => wrapper.findAll("button").find((item) => item.text() === label)!;
+      const prompt = () => wrapper.get<HTMLTextAreaElement>('[data-testid="debug-prompt-textarea"]');
+      const duration = () => wrapper.get<HTMLInputElement>('[data-testid="comfy-vid-duration"]');
+      await prompt().setValue("桌宠拖动默认提示词");
+      await duration().setValue("5");
+      await button("保存为生效提示词").trigger("click");
+      await flushPromises();
+      expect(saved).toEqual({ prompt: "桌宠拖动默认提示词" });
+      await button("保存为生效参数").trigger("click");
+      await flushPromises();
+      expect(saved.params?.duration_seconds).toBe(5);
       await wrapper.get('[data-testid="preset-desktop-music"]').trigger("click");
       await flushPromises();
-      expect((wrapper.get('[data-testid="comfy-vid-duration"]').element as HTMLInputElement).value).toBe("4");
+      expect(duration().element.value).toBe("4");
+      await wrapper.get('[data-testid="preset-desktop-drag"]').trigger("click");
+      await flushPromises();
+      expect(duration().element.value).toBe("5");
+      expect(prompt().element.value).toBe("桌宠拖动默认提示词");
 
       // 可灵分支同样自动同步 3s / 4s
       await wrapper.get('[data-testid="debug-provider-kling"]').trigger("click");

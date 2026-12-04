@@ -40,7 +40,7 @@ from .debug_runner import (
     save_uploaded_debug_image,
     validate_debug_prompt,
     validate_http_endpoint,
-    validate_wallpaper_prompt,
+    validate_active_generation_prompt,
 )
 from .decoration import (
     BACKGROUNDS, BACKGROUND_NAMES, THUMBNAILS, Accessory, Background, Decoration,
@@ -455,7 +455,7 @@ def create_app(
 
     @app.post("/api/debug/generation-options")
     def get_debug_generation_options(body: GenerationOptionsTarget, authorization: str = Header(default="")):
-        """返回当前选择的壁纸默认值或桌宠调试配置，以及独立保存的命名项。"""
+        """返回当前选择的壁纸或桌宠默认值，以及独立保存的命名项。"""
         require_settings_token(authorization)
         saved = db.get_generation_presets(body.provider, body.species).get(body.preset, {})
         return {
@@ -483,13 +483,15 @@ def create_app(
                     color = f"{BACKGROUNDS[background]}（{BACKGROUND_NAMES[background]}）"
                     options.update(background=background, prompt=body.prompt.replace(color, "{{BACKGROUND}}"))
                 # 校验模板时保留背景占位符，按用户的颜色与配饰逐一渲染。
-                validate_wallpaper_prompt(body, {**current["params"], "prompt": options["prompt"]})
+                validate_active_generation_prompt(body, {**current["params"], "prompt": options["prompt"]})
             else:
                 params = body.parameters({**current["params"], **body.params, "prompt": current["source_prompt"]},
                                          active=True)
                 options = {**{key: saved[key] for key in ("prompt", "background") if key in saved}, **params}
                 updated = build_generation_options(body, config, default_generation, options)
-                validate_wallpaper_prompt(body, {**updated["params"], "prompt": options.get("prompt", updated["source_prompt"])})
+                validate_active_generation_prompt(
+                    body, {**updated["params"], "prompt": options.get("prompt", updated["source_prompt"])},
+                )
             return options
 
         try:

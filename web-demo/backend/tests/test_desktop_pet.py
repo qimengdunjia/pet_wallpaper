@@ -13,7 +13,6 @@ from PIL import Image, ImageDraw
 
 from app.comfyui_workflows import OUTPUT_NODE
 from app.config import Settings
-from app.db import DemoDatabase
 from app.debug_runner import DebugRunner
 from app.main import create_app
 
@@ -79,21 +78,28 @@ def test_desktop_pet_resumes_generation_and_publishes_only_complete_model_bundle
             time.sleep(0.05)
         raise AssertionError(response)
 
-    app = create_app(settings)
-    # 保留旧版数据库中桌宠已保存的设置，禁止通过新入口写入壁纸生效项。
-    db: DemoDatabase = app.state.db
-    db.update_generation_options("comfyui", "dog", "desktop-music", lambda _: {
-        "prompt": "已保存的音乐动作", "sample_width": 384, "sample_height": 384,
-        "output_width": 384, "output_height": 384, "fps": 18,
-    })
-    with TestClient(app) as client:
+    with TestClient(create_app(settings)) as client:
         token = client.post("/api/settings/unlock", json={"password": "desktop-test"}).json()["token"]
         save_headers = {"Authorization": f"Bearer {token}"}
         preset = {"species": "dog", "provider": "comfyui", "media_type": "video", "preset": "desktop-music"}
         save_route = "/api/debug/generation-options"
-        changes = {**preset, "prompt": "桌宠调试用提示词"}
-        assert client.put(save_route, headers=save_headers, json=changes).status_code == 422
-        assert client.put(save_route, headers=save_headers, json={**changes, "name": "试用"}).status_code == 200
+        def save(target: dict, **values) -> dict:
+            response = client.put(save_route, headers=save_headers, json={**target, **values})
+            assert response.status_code == 200, response.json()
+            return response.json()
+
+        assert save(preset, prompt="已保存的音乐动作")["params"]["fps"] == 24
+        assert save(preset, params={"fps": 18})["prompt"] == "已保存的音乐动作"
+        save(preset, name="试用", prompt="桌宠调试用提示词")
+        music_options = save(preset, name="试用", params={"fps": 30})
+        assert music_options["named"]["params"]["试用"]["fps"] == 30
+        assert music_options["prompt"] == "已保存的音乐动作" and music_options["params"]["fps"] == 18
+        assert client.put(save_route, headers=save_headers, json={
+            **preset, "preset": "desktop-drag", "params": {"use_same_last_frame": False},
+        }).status_code == 422
+        wallpaper = client.post(save_route, headers=save_headers, json={**preset, "preset": "idle-video"}).json()
+        assert wallpaper["params"]["fps"] == 24
+        assert "已保存的音乐动作" not in wallpaper["prompt"]
         first = client.post(route, headers=headers, data={"request_key": "first"})
         assert first.status_code == 202
         job = first.json()["job"]
@@ -104,8 +110,11 @@ def test_desktop_pet_resumes_generation_and_publishes_only_complete_model_bundle
         assert client.get(early_url, headers=headers).status_code == 404
         duplicate = client.post(route, headers=headers, data={"request_key": "duplicate"}).json()["job"]
         assert duplicate["id"] == job["id"]
-        db.update_generation_options("comfyui", "dog", "desktop-music",
-                                     lambda values: {**values, "prompt": "更新后的音乐动作", "fps": 30})
+        save(preset, prompt="更新后的音乐动作")
+        save(preset, params={"fps": 30})
+        idle_target = {**preset, "preset": "desktop-idle", "media_type": "image"}
+        save(idle_target, prompt="更新后用绿幕生成桌宠待机图")
+        save(idle_target, params={"steps": 12})
 
     blocked = False
     with TestClient(create_app(settings)) as client:
@@ -161,3 +170,6 @@ def test_desktop_pet_resumes_generation_and_publishes_only_complete_model_bundle
         failed = wait_until(client, lambda data: data["jobs"][0]["status"] == "failed")
         assert failed["pets"] == [pet]
         assert len(graphs) == 7
+        new_still_graph = list(graphs.values())[-1]
+        assert "更新后用绿幕生成桌宠待机图" in new_still_graph["conditioning"]["inputs"]["prompt"]
+        assert new_still_graph["sample"]["inputs"]["steps"] == 12

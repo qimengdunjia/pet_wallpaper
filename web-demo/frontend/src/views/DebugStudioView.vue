@@ -236,8 +236,8 @@ let restoredTarget: typeof presetTarget.value | undefined;
 let pendingVideoTailTarget: typeof presetTarget.value | undefined; // 切换媒体后，保留历史图作为尾帧的操作。
 const productionProvider = computed(() => meta.value?.production_providers?.[scene.value]);
 const providerName = computed(() => provider.value === "comfyui" ? "ComfyUI" : "可灵");
-const activeOptionNote = computed(() => !isDesktop.value && productionProvider.value !== provider.value
-  ? `网页壁纸使用 ${providerName.value} 时生效`
+const activeOptionNote = computed(() => productionProvider.value && productionProvider.value !== provider.value
+  ? `${isDesktop.value ? "桌宠" : "网页壁纸"}使用 ${providerName.value} 时生效`
   : "");
 const isDragVideo = computed(() => isDesktop.value && desktopPreset.value === "desktop-drag");
 const klingTailMode = computed(() => isDragVideo.value ? "same" : klingVideo.value.last_frame_mode);
@@ -1179,7 +1179,7 @@ onBeforeUnmount(() => {
           <section class="card-section">
             <div class="section-head">
               <h2>生成用途</h2>
-              <span v-if="!isDesktop && productionProvider && productionProvider !== provider" class="badge-hint">
+              <span v-if="productionProvider && productionProvider !== provider" class="badge-hint">
                 正式生成当前使用{{ productionProvider === "mock" ? "模拟模式" : productionProvider === "kling" ? "可灵" : " ComfyUI" }}
               </span>
             </div>
@@ -1487,7 +1487,6 @@ onBeforeUnmount(() => {
               :key="optionsKey"
               label="提示词"
               :names="Object.keys(generationOptions?.named.prompt ?? {})"
-              :allow-active="!isDesktop"
               :active-note="activeOptionNote"
               :busy="optionsBusy"
               :save="(name) => handleSaveOption('prompt', name)"
@@ -1896,7 +1895,6 @@ onBeforeUnmount(() => {
               :key="optionsKey"
               label="参数"
               :names="Object.keys(generationOptions?.named.params ?? {})"
-              :allow-active="!isDesktop"
               :active-note="activeOptionNote"
               :busy="optionsBusy"
               :save="(name) => handleSaveOption('params', name)"
