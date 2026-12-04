@@ -138,7 +138,8 @@ describe("DebugStudioView", () => {
         return new Response(JSON.stringify({ token: "tok-123" }), { status: 200 });
       }
       if (url === "/api/debug/meta") {
-        return new Response(JSON.stringify(mockMeta), { status: 200 });
+        const meta = { ...mockMeta, production_providers: { ...mockMeta.production_providers, wallpaper: "mock" } };
+        return new Response(JSON.stringify(meta), { status: 200 });
       }
       if (url === "/api/debug/runs" && (!init?.method || init.method === "GET")) {
         return new Response(JSON.stringify({ runs: [] }), { status: 200 });
@@ -265,6 +266,7 @@ describe("DebugStudioView", () => {
     await flushPromises();
     expect(systemState.settingsToken).toBe("tok-123");
     expect(wrapper.find('[data-testid="debug-prompt-textarea"]').exists()).toBe(true);
+    expect(wrapper.text()).toContain("网页壁纸使用 ComfyUI 时生效");
 
     // 2. 切换用途自动回填，分别保存提示词、参数以及命名项。
     expect(wrapper.text()).not.toContain("套用预设");
@@ -352,7 +354,8 @@ describe("DebugStudioView", () => {
     expect(wrapper.text()).toContain("@image_1/@image_2");
     await flushPromises();
     expect(prompt().element.value).toBe("@image_1 生图");
-    expect(wrapper.text()).not.toContain("保存为生效提示词");
+    expect(button("保存为生效提示词").exists()).toBe(true);
+    expect(wrapper.text()).toContain("网页壁纸使用 可灵 时生效");
 
     await wrapper.find('[data-testid="kling-img-n"]').setValue("2");
     await wrapper.find("form.form-panel").trigger("submit");

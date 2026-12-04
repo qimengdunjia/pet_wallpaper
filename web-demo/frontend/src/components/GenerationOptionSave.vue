@@ -6,6 +6,7 @@ const props = defineProps<{
   label: string;
   names: string[];
   allowActive: boolean;
+  activeNote?: string; // 当前壁纸使用其他供应商时，说明默认值的生效条件。
   busy: boolean;
   save: (name?: string) => Promise<boolean>;
 }>();
@@ -73,6 +74,7 @@ async function saveActive() {
       <button type="button" :disabled="busy || !name.trim()" @click="saveNamed">保存</button>
       <button type="button" :disabled="busy" @click="naming = false">取消</button>
     </template>
+    <span v-if="activeNote" class="active-note">{{ activeNote }}</span>
   </div>
 </template>
 
@@ -106,5 +108,9 @@ async function saveActive() {
 .option-actions :disabled {
   cursor: default;
   opacity: 0.55;
+}
+.active-note {
+  color: var(--text-secondary);
+  font-size: 12px;
 }
 </style>

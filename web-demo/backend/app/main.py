@@ -494,8 +494,6 @@ def create_app(
 
         try:
             if body.name is None:
-                if body.provider != config.provider:
-                    raise ValueError("只有网页壁纸当前使用的供应商可以保存生效设置")
                 db.update_generation_options(body.provider, body.species, body.preset, update_active)
             else:
                 kind = "prompt" if body.prompt is not None else "params"

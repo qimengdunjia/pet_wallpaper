@@ -99,7 +99,13 @@ def test_debug_endpoints_require_settings_token_and_return_generation_options(tm
         assert idle_data["params"]["width"] == 2560
         assert idle_data["params"]["height"] == 1440
         assert idle_data["named"] == {"prompt": {}, "params": {}}
-        assert client.put(route, headers=headers, json={**idle, "prompt": "模拟模式不能写入"}).status_code == 422
+        saved_prompt = client.put(route, headers=headers, json={**idle, "prompt": "预先保存 ComfyUI 壁纸提示词"})
+        assert saved_prompt.status_code == 200
+        assert saved_prompt.json()["prompt"] == "预先保存 ComfyUI 壁纸提示词"
+        saved_params = client.put(route, headers=headers, json={**idle, "params": {"steps": 11}})
+        assert saved_params.status_code == 200
+        assert saved_params.json()["params"]["steps"] == 11
+        assert client.get("/api/config").json()["provider"] == "mock"
 
         portrait = {**idle, "provider": "kling", "preset": "portrait", "species": "cat"}
         p_data = client.post(route, headers=headers, json=portrait).json()

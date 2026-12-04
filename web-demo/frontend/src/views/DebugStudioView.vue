@@ -235,7 +235,10 @@ const optionsBusy = computed(() => loadingOptions.value || !generationOptions.va
 let restoredTarget: typeof presetTarget.value | undefined;
 let pendingVideoTailTarget: typeof presetTarget.value | undefined; // 切换媒体后，保留历史图作为尾帧的操作。
 const productionProvider = computed(() => meta.value?.production_providers?.[scene.value]);
-const allowActiveOptions = computed(() => !isDesktop.value && productionProvider.value === provider.value);
+const providerName = computed(() => provider.value === "comfyui" ? "ComfyUI" : "可灵");
+const activeOptionNote = computed(() => !isDesktop.value && productionProvider.value !== provider.value
+  ? `网页壁纸使用 ${providerName.value} 时生效`
+  : "");
 const isDragVideo = computed(() => isDesktop.value && desktopPreset.value === "desktop-drag");
 const klingTailMode = computed(() => isDragVideo.value ? "same" : klingVideo.value.last_frame_mode);
 const activePresetLabel = computed(() => draft.value.presetLabels[`${provider.value}:${mediaType.value}`] || "");
@@ -1484,7 +1487,8 @@ onBeforeUnmount(() => {
               :key="optionsKey"
               label="提示词"
               :names="Object.keys(generationOptions?.named.prompt ?? {})"
-              :allow-active="allowActiveOptions"
+              :allow-active="!isDesktop"
+              :active-note="activeOptionNote"
               :busy="optionsBusy"
               :save="(name) => handleSaveOption('prompt', name)"
               @choose="selectSavedOption('prompt', $event)"
@@ -1892,7 +1896,8 @@ onBeforeUnmount(() => {
               :key="optionsKey"
               label="参数"
               :names="Object.keys(generationOptions?.named.params ?? {})"
-              :allow-active="allowActiveOptions"
+              :allow-active="!isDesktop"
+              :active-note="activeOptionNote"
               :busy="optionsBusy"
               :save="(name) => handleSaveOption('params', name)"
               @choose="selectSavedOption('params', $event)"
