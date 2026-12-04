@@ -9,6 +9,7 @@ import type {
   DebugProvider,
   DebugRun,
   DebugScene,
+  DebugSpecies,
   DecorationChoice,
   DesktopPet,
   DesktopPetJob,
@@ -267,7 +268,7 @@ type GenerationOptionsTarget = {
   provider: DebugProvider;
   media_type: DebugMediaType;
   preset: DebugPreset;
-  species: DesktopPetSpecies;
+  species: DebugSpecies;
 };
 
 /** 读取指定选择的默认提示词、参数以及命名项。 */
@@ -335,6 +336,7 @@ export async function submitDebugRun(
     mediaType: DebugMediaType;
     scene?: DebugScene;
     preset?: DebugPreset;
+    species?: DebugSpecies;
     params: Record<string, unknown>;
     presetLabel?: string;
     primaryFile?: File | null;
@@ -348,6 +350,7 @@ export async function submitDebugRun(
   form.append("media_type", input.mediaType);
   if (input.scene) form.append("scene", input.scene);
   if (input.preset) form.append("preset", input.preset);
+  if (input.species) form.append("species", input.species);
   form.append("params_json", JSON.stringify(input.params));
   if (input.presetLabel) form.append("preset_label", input.presetLabel);
   if (input.primaryFile) {

@@ -30,6 +30,7 @@ from .debug_runner import (
     DebugRunConflict,
     DebugRunner,
     DebugScene,
+    DebugSpecies,
     KlingImageParams,
     KlingVideoParams,
     FormatGenerationPromptRequest,
@@ -39,6 +40,7 @@ from .debug_runner import (
     build_generation_options,
     save_uploaded_debug_image,
     validate_debug_prompt,
+    validate_debug_species,
     validate_http_endpoint,
     validate_active_generation_prompt,
 )
@@ -320,12 +322,14 @@ def serialize_debug_run(run: dict, session_id: str = "default") -> dict:
     params = dict(run["params"])
     scene = params.pop("_debug_scene", "wallpaper")  # 老任务没有场景字段，按壁纸调试记录读取。
     preset = params.pop("_debug_preset", None)  # 记录图片用途，供结果一键复用。
+    species = params.pop("_debug_species", None)  # 历史任务可缺少主体选项。
     return {
         "id": run_id,
         "provider": run["provider"],
         "media_type": run["media_type"],
         "scene": scene,
         "preset": preset,
+        "species": species,
         "preset_label": run["preset_label"],
         "status": run["status"],
         "stage": run["stage"],
@@ -504,6 +508,13 @@ def create_app(
 
         def update_active(saved: dict) -> dict:
             current = build_generation_options(body, config, default_generation, saved)
+            if body.species == "multi":
+                # 多宠调试默认值沿用调试参数校验，提示词随实际参考图在提交时校验。
+                if body.prompt is not None:
+                    return {**saved, "prompt": body.prompt}
+                params = body.parameters({**current["params"], **body.params, "prompt": current["source_prompt"]},
+                                         active=False)
+                return {**saved, **params}
             if body.prompt is not None:
                 options = {**saved, "prompt": body.prompt}
                 if body.preset == "idle":
@@ -570,6 +581,7 @@ def create_app(
         scene: DebugScene = Form(default="wallpaper"),
         params_json: str = Form(...),
         preset: DebugPreset | None = Form(default=None),
+        species: DebugSpecies | None = Form(default=None),
         preset_label: str = Form(default=""),
         primary_source: str | None = Form(default=None),
         secondary_source: str | None = Form(default=None),
@@ -592,7 +604,9 @@ def create_app(
             if preset:
                 if preset.startswith("desktop-") != (scene == "desktop"):
                     raise ValueError("生成用途与当前场景不匹配")
-                GenerationOptionsTarget(provider=provider, media_type=media_type, preset=preset)
+                GenerationOptionsTarget(provider=provider, media_type=media_type, preset=preset, species=species or "cat")
+            elif species:
+                validate_debug_species(scene, species)
             if provider == "comfyui" and media_type == "image":
                 validated_params = ComfyUIImageParams.model_validate(raw_params)
                 endpoint = validate_http_endpoint(validated_params.base_url or config.comfyui_base_url)
@@ -700,8 +714,10 @@ def create_app(
         if scene == "desktop":
             # 场景随历史参数落盘，供应商请求仍由现有参数模型组装。
             normalized_params["_debug_scene"] = scene
-            if preset:
-                normalized_params["_debug_preset"] = preset
+        if preset:
+            normalized_params["_debug_preset"] = preset
+        if species:
+            normalized_params["_debug_species"] = species
         run = db.create_debug_run(
             run_id=run_id,
             session_id=session_id,

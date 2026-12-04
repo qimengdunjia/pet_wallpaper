@@ -13,13 +13,14 @@ import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
 
-from app.comfyui_workflows import OUTPUT_NODE
+from app.comfyui_workflows import OUTPUT_NODE, ComfyUIImageParams, ComfyUIVideoParams
 from app.config import Settings
 from app.debug_runner import (
-    KlingImageParams, KlingVideoParams, PresetPromptRequest, build_debug_meta, build_preset_prompt,
+    DebugRunner, KlingImageParams, KlingVideoParams, PresetPromptRequest,
+    build_debug_kling_image_request, build_debug_meta, build_preset_prompt,
     validate_debug_prompt,
 )
-from app.generation_settings import default_generation_settings
+from app.generation_settings import DEFAULT_PROMPTS, default_generation_settings
 from app.main import create_app
 
 ASSETS_DIR = Path(__file__).resolve().parents[2] / "assets"
@@ -148,6 +149,98 @@ def test_debug_endpoints_require_settings_token_and_return_generation_options(tm
             })
             assert rejected.status_code == 422
             assert "复用同一张拖动姿势图" in rejected.json()["detail"]
+
+
+@pytest.mark.parametrize("provider", ["comfyui", "kling"])
+def test_multi_wallpaper_debug_options_and_history(tmp_path: Path, monkeypatch, provider: str):
+    """验证多宠预设、独立保存及历史主体字段，并拒绝桌宠使用多宠。"""
+    app = create_app(replace(_build_test_settings(tmp_path), kling_image_model="kling-4.0", kling_video_model="kling-4.0"))
+    queued = []
+    monkeypatch.setattr(DebugRunner, "enqueue", lambda self, run_id: queued.append(run_id))
+
+    with TestClient(app) as client:
+        headers = {"Authorization": f"Bearer {_unlock(client)}"}
+        route = "/api/debug/generation-options"
+        group = {"provider": provider, "media_type": "image", "preset": "idle", "species": "multi"}
+        for preset in ("portrait", "idle"):
+            response = client.post(route, headers=headers, json={**group, "preset": preset})
+            assert response.status_code == 200
+            options = response.json()
+            assert "多宠" in options["label"]
+            assert ("<Picture 1>" if provider == "comfyui" else "@image_1") in options["prompt"]
+            if provider == "comfyui":
+                assert options["params"]["width"] == (1024 if preset == "portrait" else 2560)
+                params = ComfyUIImageParams(**options["params"], prompt=options["prompt"])
+                workflow = params.build_workflow("group.png", "test")
+                assert options["prompt"] in workflow["conditioning"]["inputs"]["prompt"]
+            else:
+                assert options["params"]["aspect_ratio"] == ("1:1" if preset == "portrait" else "16:9")
+                for model in ("kling-v3-omni", "kling-4.0"):
+                    params = KlingImageParams(**{**options["params"], "model_name": model, "prompt": options["source_prompt"]})
+                    _, payload = build_debug_kling_image_request(params, "test-image", None, "test")
+                    submitted_prompt = payload["contents"][0]["text"] if model == "kling-4.0" else payload["prompt"]
+                    assert ("@image_1" if model == "kling-4.0" else "<<<image_1>>>") in submitted_prompt
+
+        actions = {
+            "idle-video": ("轻舔右前爪", "抬头短促张嘴"),
+            "left": ("向左侧快速伸爪", "左前方轻嗅"),
+            "center": ("肉垫轻触中央", "正前方近距离轻嗅"),
+            "right": ("向右侧快速伸爪", "右前方轻嗅"),
+        }
+        for preset, (cat_action, dog_action) in actions.items():
+            response = client.post(route, headers=headers, json={**group, "media_type": "video", "preset": preset})
+            assert response.status_code == 200
+            options = response.json()
+            prompt = options["prompt"]
+            start, end = ("<Picture 1>", "<Picture 2>") if provider == "comfyui" else ("@start", "@end")
+            assert cat_action in prompt and dog_action in prompt
+            assert start in prompt and end in prompt
+            slot = "idle" if preset == "idle-video" else preset
+            for species in ("cat", "dog"):
+                phases = DEFAULT_PROMPTS[species][slot].split("【动作过程：总时长 4 秒】\n")[1].split("【重要约束】")[0]
+                for line in phases.strip().splitlines():
+                    assert line.replace("画面中央原位", "首帧中自己的原位") in options["source_prompt"]
+            if provider == "comfyui":
+                params = ComfyUIVideoParams(**{**options["params"], "prompt": prompt, "seed": 49})
+                workflow = params.build_workflow("group.png", "test")
+                assert prompt in workflow["conditioning"]["inputs"]["prompt"]
+            else:
+                for model in ("kling-3.0", "kling-4.0"):
+                    for end_mode in ("same", "custom", "none"):
+                        params = KlingVideoParams(**{
+                            **options["params"], "model": model, "last_frame_mode": end_mode,
+                            "prompt": options["source_prompt"],
+                        })
+                        submitted_prompt = params.final_prompt()
+                        assert cat_action in submitted_prompt and dog_action in submitted_prompt
+                        if end_mode == "none":
+                            assert "@end" not in submitted_prompt and "尾帧参考图" not in submitted_prompt
+
+        assert client.post(route, headers=headers, json={**group, "preset": "desktop-idle"}).status_code == 422
+        video = {**group, "media_type": "video", "preset": "idle-video"}
+        params = {"seed": None} if provider == "comfyui" else {"last_frame_mode": "none"}
+        saved_video = client.put(route, headers=headers, json={**video, "params": params})
+        assert saved_video.status_code == 200
+        assert all(saved_video.json()["params"][key] == value for key, value in params.items())
+        if provider == "kling":
+            assert "@end" not in saved_video.json()["prompt"]
+
+        prompt = "<Picture 1> 中所有宠物正对镜头。"
+        saved = client.put(route, headers=headers, json={**group, "prompt": prompt})
+        assert saved.status_code == 200
+        options = client.post(route, headers=headers, json=group).json()
+        assert options["source_prompt"] == prompt
+        assert client.post(route, headers=headers, json={**group, "species": "cat"}).json()["source_prompt"] != prompt
+
+        response = client.post("/api/debug/runs", headers=headers, data={
+            **group, "params_json": json.dumps({**options["params"], "prompt": options["prompt"]}),
+        }, files={"primary_file": ("group.png", _make_png_bytes(), "image/png")})
+        assert response.status_code == 202
+        run = response.json()["run"]
+        assert queued == [run["id"]]
+        history = client.get(f"/api/debug/runs/{run['id']}", headers=headers).json()["run"]
+        assert history["species"] == "multi" and history["preset"] == "idle"
+        assert "_debug_species" not in history["params"]
 
 
 def test_kling_debug_meta_presets_and_submission_normalize_picture_refs(tmp_path: Path):

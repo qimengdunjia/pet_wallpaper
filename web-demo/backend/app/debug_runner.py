@@ -69,6 +69,7 @@ logger = logging.getLogger(__name__)
 DebugProvider = Literal["comfyui", "kling"]
 DebugMediaType = Literal["image", "video"]
 DebugScene = Literal["wallpaper", "desktop"]
+DebugSpecies = Literal["cat", "dog", "bird", "multi"]
 DebugPreset = Literal[
     "portrait", "idle", "idle-video", "left", "center", "right",
     "desktop-idle", "desktop-drag-pose", "desktop-idle-video", "desktop-music", "desktop-click", "desktop-drag",
@@ -79,6 +80,7 @@ DESKTOP_VIDEO_SIZE = 384
 DESKTOP_VIDEO_DURATION = 4
 DESKTOP_DRAG_VIDEO_DURATION = 3
 DESKTOP_SPECIES_NAMES = {"cat": "猫咪", "dog": "狗狗", "bird": "鸟"}
+WALLPAPER_SPECIES_NAMES = {"cat": "猫咪", "dog": "狗狗", "multi": "多宠"}
 DESKTOP_CHROMA = {"cat": "00FF00", "dog": "00FF00", "bird": "0000FF"}  # 蓝幕保留鹦鹉的绿色羽毛
 DESKTOP_SUBJECT_DETAILS = {
     "cat": (
@@ -432,22 +434,29 @@ def validate_debug_prompt(
         validate_image_reference_prompt(params.prompt, has_secondary=has_secondary)
 
 
+def validate_debug_species(scene: DebugScene, species: DebugSpecies) -> None:
+    """校验场景 scene 是否支持选择 species，组合无效时抛出 ValueError。"""
+    if scene == "desktop" and species == "multi":
+        raise ValueError("多宠预设仅用于壁纸")
+    if scene == "wallpaper" and species == "bird":
+        raise ValueError("鸟类预设仅用于桌宠")
+
+
 class GenerationOptionsTarget(BaseModel):
     """按供应商、媒体类型、用途与物种定位一份生成设置。"""
 
     provider: DebugProvider
     media_type: DebugMediaType
     preset: DebugPreset
-    species: Literal["cat", "dog", "bird"] = "cat"
+    species: DebugSpecies = "cat"
 
     @model_validator(mode="after")
-    def check_desktop_preset(self) -> "GenerationOptionsTarget":
-        """校验桌宠预设的媒体类型及壁纸物种，返回当前请求。"""
+    def check_preset(self) -> "GenerationOptionsTarget":
+        """校验预设的媒体类型与场景支持的主体，返回当前请求。"""
         image_presets = {"portrait", "idle", *DESKTOP_IMAGE_PRESETS}
         if self.media_type != ("image" if self.preset in image_presets else "video"):
             raise ValueError("预设用途与媒体类型不匹配")
-        if not self.preset.startswith("desktop-") and self.species == "bird":
-            raise ValueError("鸟类预设仅用于桌宠")
+        validate_debug_species("desktop" if self.preset.startswith("desktop-") else "wallpaper", self.species)
         return self
 
 
@@ -690,20 +699,49 @@ def _build_desktop_preset(req: PresetPromptRequest) -> dict[str, Any]:
     }
 
 
+def _multi_wallpaper_video_prompt(prompts: dict[str, dict[str, str]], slot: str, label: str) -> str:
+    """合并 prompts 中猫狗对应 slot 的完整动作与约束，返回用途为 label 的同框视频提示词。"""
+    introduction = (
+        "完全以 <Picture 1> 作为唯一视觉锚点（视频首帧 <Picture 1> 与尾帧 <Picture 2> 均为同一张 <Picture 1>），"
+        f"生成同一段 4 秒的多宠壁纸循环视频，用途为{label}。保留参考图中每只宠物的身份、数量、左右顺序、相对体型和位置，"
+        "固定镜头，保持原有背景、配饰及前景的遮挡关系。所有宠物始终同框，动作互不遮挡，不穿模、不交换位置。\n"
+        "下方猫咪与狗狗的时间线都从 0 秒开始，在同一段 4 秒内并行。每种实际出现的宠物由靠近目标区域的一只执行对应动作，"
+        "该物种未出现则跳过其动作。其余宠物保持首帧中的位置、姿态和配饰，只做自然呼吸、眨眼等轻微待机动作，最后共同复位。"
+    )
+    sections = [introduction]
+    for species in ("cat", "dog"):
+        name = WALLPAPER_SPECIES_NAMES[species]
+        original = prompts[species][slot]
+        # 共用首尾帧与时长声明，物种各自的画面细节、分秒动作和约束按原文保留。
+        _, heading, details = original.partition("\n\n【视觉风格与画面锚定】")
+        section = (heading + details).lstrip() if heading else original
+        section = (
+            section.replace(f"{name}位于画面正中央", f"{name}保持 <Picture 1> 中自己的原有横向位置")
+            .replace("米白色背景", "首帧原有背景")
+            .replace("其他动物", "参考图以外的动物")
+            .replace("画面中央原位", "首帧中自己的原位")
+            .replace("保持居中正对前方", "保持自己的横向位置并正对前方")
+        )
+        sections.append(f"【{name}动作与画面要求】\n{section}")
+    return "\n\n".join(sections)
+
+
 def build_preset_prompt(
     req: PresetPromptRequest,
     current_settings: dict,
 ) -> dict[str, Any]:
-    """按用途、供应商和物种生成调试提示词与推荐参数。"""
+    """根据请求 req 和默认配置 current_settings，返回调试提示词与推荐参数。"""
     if req.preset.startswith("desktop-"):
         return _build_desktop_preset(req)
 
-    species_prompts = current_settings["prompts"][req.species]
+    label = WALLPAPER_SPECIES_NAMES[req.species]
     kling_refs = KLING_IMAGE_4_REFS if req.model_name == "kling-4.0" else KLING_IMAGE_REFS
+    image_refs = kling_refs if req.provider == "kling" else ("<Picture 1>", "<Picture 2>")
+    prompts = current_settings["prompts"]
     if req.media_type == "image":
+        image_prompt = prompts[req.species]["image"] if req.species != "multi" else ""
         if req.preset == "portrait":
-            image_ref = kling_refs[0] if req.provider == "kling" else "<Picture 1>"
-            prompt = portrait_prompt(species_prompts["image"], req.species, image_ref=image_ref)
+            prompt = portrait_prompt(image_prompt, req.species, image_ref=image_refs[0])
             recommended: dict[str, Any] = (
                 {"width": PORTRAIT_IMAGE_SIZE[0], "height": PORTRAIT_IMAGE_SIZE[1]}
                 if req.provider == "comfyui"
@@ -713,12 +751,11 @@ def build_preset_prompt(
                 "prompt": prompt,
                 "recommended_params": recommended,
                 "secondary_source": None,
-                "preset_label": f"正面照 · {'猫咪' if req.species == 'cat' else '狗狗'}",
+                "preset_label": f"正面照 · {label}",
             }
         # 待机图 (16:9)
-        image_refs = kling_refs if req.provider == "kling" else ("<Picture 1>", "<Picture 2>")
         decoration = {"background": req.background, "accessory": req.accessory}
-        prompt = styled_idle_prompt(species_prompts["image"], decoration, req.species, image_refs=image_refs)
+        prompt = styled_idle_prompt(image_prompt, decoration, req.species, image_refs=image_refs)
         recommended = (
             {"width": current_settings["image_width"], "height": current_settings["image_height"]}
             if req.provider == "comfyui"
@@ -729,7 +766,7 @@ def build_preset_prompt(
             "recommended_params": recommended,
             "secondary_source": f"accessory:{req.accessory}" if req.accessory != "none" else None,
             "preset_label": (
-                f"待机图 · {'猫咪' if req.species == 'cat' else '狗狗'} · "
+                f"待机图 · {label} · "
                 f"{BACKGROUND_NAMES[req.background]} · {ACCESSORY_NAMES[req.accessory]}"
             ),
         }
@@ -737,7 +774,10 @@ def build_preset_prompt(
     slot_map = {"idle-video": "idle", "left": "left", "center": "center", "right": "right"}
     slot_names = {"idle-video": "待机动画", "left": "左侧交互", "center": "中央交互", "right": "右侧交互"}
     prompt_key = slot_map.get(req.preset, "idle")
-    base = species_prompts[prompt_key]
+    base = (
+        _multi_wallpaper_video_prompt(prompts, prompt_key, slot_names[req.preset])
+        if req.species == "multi" else prompts[req.species][prompt_key]
+    )
     source_prompt = styled_video_prompt(base) if req.include_decoration_constraint else base
     prompt = source_prompt
     if req.provider == "kling":
@@ -756,7 +796,7 @@ def build_preset_prompt(
         "source_prompt": source_prompt,  # 保留原文，切换模型时无需反向转换已渲染的文字。
         "recommended_params": recommended,
         "secondary_source": None,
-        "preset_label": f"{slot_names.get(req.preset, req.preset)} · {'猫咪' if req.species == 'cat' else '狗狗'}",
+        "preset_label": f"{slot_names.get(req.preset, req.preset)} · {label}",
     }
 
 
@@ -781,20 +821,27 @@ def build_generation_options(
         model_name=model_name, background=background,
     ), defaults)
     source = saved.get("prompt", template.get("source_prompt", template["prompt"]))
-    if target.preset == "idle":
+    if target.preset == "idle" and target.species != "multi":
         source = render_saved_idle_prompt(source, background)
 
     overrides = {key: value for key, value in saved.items() if key not in {"prompt", "background"}}
+    automatic_seed = (
+        target.provider == "comfyui" and not is_image
+        and not target.preset.startswith("desktop-") and saved.get("seed") is None
+    )
+    if automatic_seed:
+        overrides.pop("seed", None)
     options = generation_parameter_model(target).model_validate({
         **initial, **template["recommended_params"], **overrides, "prompt": source,
     }).model_dump(exclude={"prompt"})
-    if target.provider == "comfyui" and not is_image and not target.preset.startswith("desktop-") and "seed" not in saved:
+    if automatic_seed:
         options["seed"] = None  # 壁纸视频未指定 Seed 时随任务生成。
 
     prompt = source
     if target.provider == "kling" and options["auto_format_prompt"]:
         prompt = FormatGenerationPromptRequest(
             prompt=source, media_type=target.media_type, model_name=model_name,
+            last_frame_mode=options.get("last_frame_mode", "same"),
         ).formatted()
     return {"prompt": prompt, "source_prompt": source, "params": options, "label": template["preset_label"]}
 

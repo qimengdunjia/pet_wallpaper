@@ -6,6 +6,7 @@ const props = defineProps<{
   label: string;
   names: string[];
   activeNote?: string; // 当前场景使用其他供应商时，说明默认值的生效条件。
+  debugOnly?: boolean; // 调试默认值使用独立的按钮文案。
   busy: boolean;
   save: (name?: string) => Promise<boolean>;
 }>();
@@ -51,11 +52,11 @@ async function saveActive() {
       :disabled="busy"
       @change="emit('choose', selectedName)"
     >
-      <option value="">生效{{ label }}</option>
+      <option value="">{{ debugOnly ? "默认" : "生效" }}{{ label }}</option>
       <option v-for="item in names" :key="item" :value="item">{{ item }}</option>
     </select>
     <button type="button" :disabled="busy" @click="saveActive">
-      保存为生效{{ label }}
+      保存为{{ debugOnly ? "默认" : "生效" }}{{ label }}
     </button>
     <button v-if="!naming" type="button" :disabled="busy" @click="openName">
       另存{{ label }}

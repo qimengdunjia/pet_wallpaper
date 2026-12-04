@@ -32,7 +32,7 @@ import type {
   DebugProvider,
   DebugRun,
   DebugScene,
-  DesktopPetSpecies,
+  DebugSpecies,
   KlingImageParams,
   KlingVideoParams,
 } from "@/types";
@@ -181,7 +181,7 @@ function createSceneDraft(targetScene: DebugScene = "wallpaper") {
     videoSecondary: createImageSelection(),
     advancedJson: { comfyImage: "", comfyVideo: "", klingImage: "", klingVideo: "" },
     presetLabels: {} as Partial<Record<`${DebugProvider}:${DebugMediaType}`, string>>,
-    species: "cat" as DesktopPetSpecies,
+    species: "cat" as DebugSpecies,
   };
 }
 
@@ -200,7 +200,7 @@ const videoSecondary = computed(() => draft.value.videoSecondary);
 const advancedJson = computed(() => draft.value.advancedJson);
 const presetSpecies = computed({
   get: () => draft.value.species,
-  set: (species: DesktopPetSpecies) => { draft.value.species = species; },
+  set: (species: DebugSpecies) => { draft.value.species = species; },
 });
 const advancedOpen = ref(false);
 
@@ -226,6 +226,7 @@ let studioActive = true;
 
 const isUnlocked = computed(() => Boolean(systemState.settingsToken && meta.value));
 const isDesktop = computed(() => scene.value === "desktop");
+const isMulti = computed(() => presetSpecies.value === "multi");
 const desktopPreset = computed(() => mediaType.value === "image" ? desktopImagePreset.value : desktopVideoPreset.value);
 const presetTarget = computed(() => ({
   provider: provider.value,
@@ -239,7 +240,7 @@ let restoredTarget: typeof presetTarget.value | undefined;
 let pendingVideoTailTarget: typeof presetTarget.value | undefined; // 切换媒体后，保留历史图作为尾帧的操作。
 const productionProvider = computed(() => meta.value?.production_providers?.[scene.value]);
 const providerName = computed(() => provider.value === "comfyui" ? "ComfyUI" : "可灵");
-const activeOptionNote = computed(() => productionProvider.value && productionProvider.value !== provider.value
+const activeOptionNote = computed(() => !isMulti.value && productionProvider.value && productionProvider.value !== provider.value
   ? `${isDesktop.value ? "桌宠" : "网页壁纸"}使用 ${providerName.value} 时生效`
   : "");
 const isDragVideo = computed(() => isDesktop.value && desktopPreset.value === "desktop-drag");
@@ -798,6 +799,7 @@ async function handleSubmit() {
       mediaType: mediaType.value,
       scene: scene.value,
       preset: presetTarget.value.preset,
+      species: presetSpecies.value,
       params: paramsPayload,
       presetLabel: label,
       primaryFile: primary.file,
@@ -865,6 +867,7 @@ function useOutputAsImage(
   if (!output.source_ref) return;
   const previousTarget = presetTarget.value;
   mediaType.value = targetMedia;
+  if (slot === "primary" && run.species) presetSpecies.value = run.species;
   if (isDesktop.value && slot === "primary") {
     if (targetMedia === "video") {
       const usesDragPose = run.preset === "desktop-drag-pose";
@@ -910,6 +913,7 @@ function restoreRunToForm(run: DebugRun) {
   switchScene(run.scene ?? "wallpaper");
   provider.value = run.provider;
   mediaType.value = run.media_type;
+  if (run.species) presetSpecies.value = run.species;
   const legacyDrag = isDesktop.value && !run.preset && run.media_type === "video"
     && run.preset_label.startsWith("桌宠 · 拖动宠物");
   if (isDesktop.value && run.media_type === "image") {
@@ -1238,7 +1242,7 @@ onBeforeUnmount(() => {
             </p>
 
             <div class="preset-row">
-              <div class="mini-segment" role="group" aria-label="物种">
+              <div class="mini-segment" role="group" aria-label="宠物类型">
                 <button
                   type="button"
                   :aria-pressed="presetSpecies === 'cat'"
@@ -1260,6 +1264,14 @@ onBeforeUnmount(() => {
                   @click="presetSpecies = 'bird'"
                 >
                   鸟
+                </button>
+                <button
+                  v-else
+                  type="button"
+                  :aria-pressed="isMulti"
+                  @click="presetSpecies = 'multi'"
+                >
+                  多宠
                 </button>
               </div>
 
@@ -1356,6 +1368,7 @@ onBeforeUnmount(() => {
                 <div class="slot-title">
                   <strong>{{
                     isDragVideo ? "拖动姿势图（首尾帧）"
+                      : isMulti ? mediaType === "image" ? "主参考图（宠物合照）" : "首帧参考图（多宠待机图）"
                       : mediaType === "video" ? "首帧参考图（待机图）"
                       : isDesktop && desktopImagePreset === "desktop-drag-pose" ? "主参考图（待机图或原照）"
                       : "主参考图（宠物原照）"
@@ -1379,7 +1392,9 @@ onBeforeUnmount(() => {
                 <div class="thumb-box" @click="primaryFileInput?.click()">
                   <img v-if="activePrimary.previewUrl" :src="activePrimary.previewUrl" alt="主参考图预览" />
                   <span v-else class="thumb-placeholder">{{
-                    isDragVideo ? "上传拖动姿势图，或从生图结果设为拖动首尾帧" : "点击上传或从下方选择样例"
+                    isDragVideo ? "上传拖动姿势图，或从生图结果设为拖动首尾帧"
+                      : isMulti ? mediaType === "image" ? "点击上传多宠合照" : "上传多宠待机图，或从生图结果设为首帧"
+                      : "点击上传或从下方选择样例"
                   }}</span>
                 </div>
                 <div class="slot-caption" :title="activePrimary.label">
@@ -1541,6 +1556,7 @@ onBeforeUnmount(() => {
               label="提示词"
               :names="Object.keys(generationOptions?.named.prompt ?? {})"
               :active-note="activeOptionNote"
+              :debug-only="isMulti"
               :busy="optionsBusy"
               :save="(name) => handleSaveOption('prompt', name)"
               @choose="selectSavedOption('prompt', $event)"
@@ -1949,6 +1965,7 @@ onBeforeUnmount(() => {
               label="参数"
               :names="Object.keys(generationOptions?.named.params ?? {})"
               :active-note="activeOptionNote"
+              :debug-only="isMulti"
               :busy="optionsBusy"
               :save="(name) => handleSaveOption('params', name)"
               @choose="selectSavedOption('params', $event)"

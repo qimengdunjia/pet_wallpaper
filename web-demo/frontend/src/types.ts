@@ -143,6 +143,7 @@ export interface AppConfig {
 export type DebugProvider = "comfyui" | "kling";
 export type DebugMediaType = "image" | "video";
 export type DebugScene = "wallpaper" | "desktop";
+export type DebugSpecies = DesktopPetSpecies | "multi"; // 多宠同框仅用于壁纸调试。
 export interface ProductionProviders {
   wallpaper: ProviderMode; // 网页壁纸使用的实际供应商，启动配置可指定模拟模式。
   desktop: DebugProvider; // 桌宠使用的实际供应商。
@@ -331,7 +332,8 @@ export interface DebugRun {
   provider: DebugProvider;
   media_type: DebugMediaType;
   scene?: DebugScene; // 未标记场景的历史任务使用壁纸调试台。
-  preset?: DebugPreset | null; // 用于区分待机图与拖动姿势图的复用入口。
+  preset?: DebugPreset | null; // 用途随任务保存，供回填与复用。
+  species?: DebugSpecies | null; // 旧任务没有主体选项。
   preset_label: string;
   status: DebugRunStatus;
   stage: string;
