@@ -4,6 +4,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import CarBottomDock from "@/components/CarBottomDock.vue";
 import DebugStudioView from "@/views/DebugStudioView.vue";
 import { setRoute, resetSystemState, systemState } from "@/stores/systemStore";
+import type { DebugProvider, DebugScene, ProductionProviders } from "@/types";
 
 const mockMeta = {
   production_providers: { wallpaper: "comfyui", desktop: "comfyui" },
@@ -124,6 +125,64 @@ describe("DebugStudioView", () => {
   beforeEach(() => {
     resetSystemState();
     vi.restoreAllMocks();
+  });
+
+  it("分别切换壁纸和桌宠实际供应商，并在请求失败时保留当前选择", async () => {
+    systemState.settingsToken = "switch-test";
+    systemState.config = {
+      provider: "mock", mock_controls_enabled: true, default_mock_delay_seconds: 2, max_upload_mb: 10,
+      transitions: { intro: null, loop: null }, sample_uploads: { cat: "", dog: "" },
+    };
+    const providers: ProductionProviders = { wallpaper: "mock", desktop: "comfyui" };
+    const updates: Array<{ scene: DebugScene; provider: DebugProvider }> = [];
+    let rejectSwitch = true;
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/api/debug/meta") return Response.json({ ...mockMeta, production_providers: providers });
+      if (url === "/api/debug/runs") return Response.json({ runs: [] });
+      if (url.startsWith("/api/debug/comfyui/info")) return Response.json({ online: false });
+      if (url === "/api/debug/generation-options") {
+        return Response.json({ prompt: "测试提示词", params: {}, named: { prompt: {}, params: {} }, label: "测试用途" });
+      }
+      if (url === "/api/debug/production-provider" && init?.method === "PUT") {
+        const body = JSON.parse(String(init.body)) as { scene: DebugScene; provider: DebugProvider };
+        updates.push(body);
+        if (rejectSwitch) return Response.json({ detail: "请先在后端配置可灵 API 密钥" }, { status: 422 });
+        providers[body.scene] = body.provider;
+        return Response.json({ production_providers: providers, mock_controls_enabled: providers.wallpaper === "mock" });
+      }
+      throw new Error(url);
+    }));
+    const wrapper = mount(DebugStudioView);
+    try {
+      await flushPromises();
+      const chooser = () => wrapper.get('[aria-label="实际生成供应商"]');
+      expect(wrapper.text()).toContain("当前为模拟模式");
+      await chooser().findAll("button")[1].trigger("click");
+      await flushPromises();
+      expect(wrapper.text()).toContain("请先在后端配置可灵 API 密钥");
+      expect(systemState.config?.provider).toBe("mock");
+
+      rejectSwitch = false;
+      await chooser().findAll("button")[0].trigger("click");
+      await flushPromises();
+      expect(systemState.config?.provider).toBe("comfyui");
+      expect(systemState.config?.mock_controls_enabled).toBe(false);
+      await wrapper.get('[data-testid="debug-scene-desktop"]').trigger("click");
+      await chooser().findAll("button")[1].trigger("click");
+      await flushPromises();
+      expect(chooser().findAll("button")[1].attributes("aria-pressed")).toBe("true");
+      expect(wrapper.get('[data-testid="debug-provider-comfyui"]').attributes("aria-pressed")).toBe("true");
+      await wrapper.get('[data-testid="debug-scene-wallpaper"]').trigger("click");
+      expect(chooser().findAll("button")[0].attributes("aria-pressed")).toBe("true");
+      expect(updates).toEqual([
+        { scene: "wallpaper", provider: "kling" }, { scene: "wallpaper", provider: "comfyui" },
+        { scene: "desktop", provider: "kling" },
+      ]);
+    } finally {
+      wrapper.unmount();
+      vi.unstubAllGlobals();
+    }
   });
 
   it("解锁后自动加载提示词和参数、独立保存并提交 ComfyUI/可灵任务，并一键将产出图设为视频首帧", async () => {

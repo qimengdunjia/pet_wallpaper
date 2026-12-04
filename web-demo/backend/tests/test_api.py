@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import io
 import json
@@ -26,6 +27,7 @@ from app import main as demo_main  # noqa: E402
 from app.comfyui import ComfyUIGenerationProvider  # noqa: E402
 from app.config import Settings  # noqa: E402
 from app.db import DemoDatabase  # noqa: E402
+from app.debug_runner import DebugRunner  # noqa: E402
 from app.main import create_app  # noqa: E402
 from app.providers import BaseGenerationProvider, KlingGenerationProvider  # noqa: E402
 
@@ -67,6 +69,86 @@ def _wait_job(
             return job
         time.sleep(0.05)
     raise AssertionError(f"任务 {job_id} 在 {timeout}s 内未结束")
+
+
+def test_switch_production_providers_routes_new_jobs_and_persists(tmp_path: Path, monkeypatch):
+    """通过切换接口验证分场景路由、任务快照、重复提交及服务重启。"""
+    settings = _make_settings(tmp_path, settings_password="switch-test", kling_api_key="stub-key")
+    wallpaper_calls = {}
+    desktop_calls = set()
+
+    class PausedWallpaperProvider(BaseGenerationProvider):
+        """记录实际接收任务的供应商，等待测试结束以验证切换期间的任务快照。"""
+
+        def __init__(self, mode: str):
+            self.mode = mode
+
+        async def generate(self, job, pet, output_dir, persist_remote, update_progress):
+            wallpaper_calls[job["id"]] = self.mode
+            await asyncio.Event().wait()
+
+    def pause_desktop(mode: str):
+        async def execute(_runner, run, _output_dir):
+            desktop_calls.add((run["provider"], mode))
+            await asyncio.Event().wait()
+        return execute
+
+    monkeypatch.setattr("app.worker.build_provider", lambda config: PausedWallpaperProvider(config.provider))
+    monkeypatch.setattr(DebugRunner, "_run_comfyui", pause_desktop("comfyui"))
+    monkeypatch.setattr(DebugRunner, "_run_kling", pause_desktop("kling"))
+
+    switch_url = "/api/debug/production-provider"
+    app = create_app(settings)
+    with TestClient(app) as client:
+        assert client.put(switch_url, json={"scene": "desktop", "provider": "kling"}).status_code == 401
+        token = client.post("/api/settings/unlock", json={"password": "switch-test"}).json()["token"]
+        headers = {"Authorization": f"Bearer {token}"}
+
+        def switch(scene: str, provider: str) -> dict:
+            response = client.put(switch_url, headers=headers, json={"scene": scene, "provider": provider})
+            assert response.status_code == 200, response.json()
+            return response.json()
+
+        def submit_wallpaper(pet_id: str, key: str) -> dict:
+            result = client.post("/api/generations", data={
+                "pet_id": pet_id, "idempotency_key": key,
+            }, files={"photo": ("pet.jpg", _make_jpeg_bytes(), "image/jpeg")})
+            assert result.status_code in (200, 202), result.json()
+            return result.json()["job"]
+
+        assert switch("desktop", "kling")["production_providers"] == {"wallpaper": "mock", "desktop": "kling"}
+        assert client.get("/api/config").json()["mock_controls_enabled"] is True
+        assert switch("wallpaper", "comfyui")["mock_controls_enabled"] is False
+        assert client.get("/api/config").json()["provider"] == "comfyui"
+
+        dog = client.post("/api/pets", json={"species": "dog"}).json()["pet"]["id"]
+        first = submit_wallpaper(dog, "first")
+        first_desktop = client.post("/api/desktop-pets/preset-dog", data={"request_key": "first"}).json()["job"]
+
+        assert switch("wallpaper", "kling")["production_providers"] == {"wallpaper": "kling", "desktop": "kling"}
+        assert switch("desktop", "comfyui")["production_providers"] == {"wallpaper": "kling", "desktop": "comfyui"}
+        assert submit_wallpaper(dog, "first")["id"] == first["id"]
+        assert client.post("/api/desktop-pets/preset-dog", data={"request_key": "again"}).json()["job"]["id"] == first_desktop["id"]
+
+        cat = client.post("/api/pets", json={"species": "cat"}).json()["pet"]["id"]
+        second = submit_wallpaper(cat, "second")
+        second_desktop = client.post("/api/desktop-pets/preset-cat", data={"request_key": "second"}).json()["job"]
+        assert first["provider"] == "comfyui" and second["provider"] == "kling"
+        desktop_jobs = {job["id"]: job["provider"] for job in app.state.db.list_desktop_jobs()}
+        assert desktop_jobs == {first_desktop["id"]: "kling", second_desktop["id"]: "comfyui"}
+
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and (len(wallpaper_calls) < 2 or len(desktop_calls) < 2):
+            time.sleep(0.02)
+        assert wallpaper_calls == {first["id"]: "comfyui", second["id"]: "kling"}
+        assert desktop_calls == {("kling", "kling"), ("comfyui", "comfyui")}
+
+    with TestClient(create_app(settings)) as client:
+        token = client.post("/api/settings/unlock", json={"password": "switch-test"}).json()["token"]
+        meta = client.get("/api/debug/meta", headers={"Authorization": f"Bearer {token}"}).json()
+        assert meta["production_providers"] == {"wallpaper": "kling", "desktop": "comfyui"}
+        assert client.get("/api/config").json()["provider"] == "kling"
+        assert client.get(f"/api/generations/{first['id']}").json()["job"]["provider"] == "comfyui"
 
 
 def test_decoration_waits_for_confirmation_across_restart(tmp_path: Path):

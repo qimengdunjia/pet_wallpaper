@@ -1,4 +1,4 @@
-<!-- 文件用途：在壁纸与桌宠场景中调试 ComfyUI 和 Kling 的图片、视频参数与结果。 -->
+<!-- 文件用途：切换壁纸与桌宠的实际供应商，并调试图片、视频参数与结果。 -->
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import backIcon from "@/assets/mastergo/back-chevron.svg";
@@ -15,6 +15,7 @@ import {
   fetchDebugRuns,
   inspectDebugComfyUI,
   saveGenerationOption,
+  setProductionProvider,
   submitDebugRun,
   unlockGenerationSettings,
 } from "@/lib/api";
@@ -47,6 +48,8 @@ const password = ref("");
 const passwordInput = ref<HTMLInputElement>();
 const unlocking = ref(false);
 const authError = ref("");
+const switchingProductionProvider = ref(false);
+const productionProviderErrors = reactive<Record<DebugScene, string>>({ wallpaper: "", desktop: "" });
 
 const meta = ref<DebugMeta | null>(null);
 const comfyInfo = ref<ComfyUIInfoResponse | null>(null);
@@ -358,6 +361,34 @@ function switchScene(next: DebugScene) {
   scene.value = next;
   submitError.value = "";
   payloadExpanded.value = false;
+}
+
+/** 将当前场景的实际生成切换到 next，成功后同步调试台和网页运行状态。 */
+async function switchProductionProvider(next: DebugProvider) {
+  const token = systemState.settingsToken;
+  if (!token || switchingProductionProvider.value || productionProvider.value === next) return;
+  const target = scene.value;
+  switchingProductionProvider.value = true;
+  productionProviderErrors[target] = "";
+  try {
+    const result = await setProductionProvider(token, target, next);
+    if (systemState.config) {
+      systemState.config.provider = result.production_providers.wallpaper;
+      systemState.config.mock_controls_enabled = result.mock_controls_enabled;
+    }
+    if (meta.value && systemState.settingsToken === token) {
+      meta.value.production_providers = result.production_providers;
+    }
+    const label = target === "wallpaper" ? "壁纸" : "桌宠";
+    const actual = result.production_providers[target];
+    showToast(`${label}生成已切换到 ${actual === "kling" ? "可灵" : "ComfyUI"}`, "success");
+  } catch (err) {
+    if (!handleAuthExpired(err)) {
+      productionProviderErrors[target] = err instanceof Error ? err.message : "切换实际供应商失败";
+    }
+  } finally {
+    switchingProductionProvider.value = false;
+  }
 }
 
 function trackObjectUrl(url: string): string {
@@ -1132,14 +1163,14 @@ onBeforeUnmount(() => {
             </button>
           </div>
 
-          <div class="segment-group" role="group" aria-label="生成分支">
+          <div class="segment-group" role="group" aria-label="调试分支">
             <button
               type="button"
               :aria-pressed="provider === 'comfyui'"
               data-testid="debug-provider-comfyui"
               @click="provider = 'comfyui'"
             >
-              ComfyUI 分支
+              调试 ComfyUI
             </button>
             <button
               type="button"
@@ -1147,7 +1178,7 @@ onBeforeUnmount(() => {
               data-testid="debug-provider-kling"
               @click="provider = 'kling'"
             >
-              可灵 Kling 分支
+              调试可灵
             </button>
           </div>
 
@@ -1179,10 +1210,32 @@ onBeforeUnmount(() => {
           <section class="card-section">
             <div class="section-head">
               <h2>生成用途</h2>
-              <span v-if="productionProvider && productionProvider !== provider" class="badge-hint">
-                正式生成当前使用{{ productionProvider === "mock" ? "模拟模式" : productionProvider === "kling" ? "可灵" : " ComfyUI" }}
-              </span>
+              <div class="production-provider">
+                <span>{{ isDesktop ? "桌宠实际生成" : "壁纸实际生成" }}</span>
+                <span v-if="productionProvider === 'mock'" class="badge-hint">当前为模拟模式</span>
+                <div class="mini-segment" role="group" aria-label="实际生成供应商">
+                  <button
+                    type="button"
+                    :aria-pressed="productionProvider === 'comfyui'"
+                    :disabled="switchingProductionProvider"
+                    @click="switchProductionProvider('comfyui')"
+                  >
+                    ComfyUI
+                  </button>
+                  <button
+                    type="button"
+                    :aria-pressed="productionProvider === 'kling'"
+                    :disabled="switchingProductionProvider"
+                    @click="switchProductionProvider('kling')"
+                  >
+                    可灵
+                  </button>
+                </div>
+              </div>
             </div>
+            <p v-if="productionProviderErrors[scene]" class="error-text" role="alert">
+              {{ productionProviderErrors[scene] }}
+            </p>
 
             <div class="preset-row">
               <div class="mini-segment" role="group" aria-label="物种">
@@ -2312,6 +2365,15 @@ onBeforeUnmount(() => {
   margin: 0;
   font-size: 15px;
   font-weight: 700;
+}
+
+.production-provider {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--text-secondary);
 }
 
 .badge-hint {

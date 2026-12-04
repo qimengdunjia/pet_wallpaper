@@ -90,6 +90,13 @@ class CurrentWallpaperRequest(BaseModel):
     version_id: str = Field(min_length=1, max_length=64)
 
 
+class ProductionProviderRequest(BaseModel):
+    """指定要切换的生成场景 scene 及其实际供应商 provider。"""
+
+    scene: DebugScene
+    provider: DebugProvider
+
+
 class ConfirmDecorationItem(Decoration):
     """为一只宠物指定待确认的任务 ID、背景与配饰。"""
 
@@ -351,6 +358,14 @@ def create_app(
     desktop_recognizer = DesktopPetRecognizer(config.assets_dir / "desktop-pets" / "nanodet.onnx")
     desktop_generator = DesktopPetGenerator(config, db, runner)
 
+    def production_providers() -> dict[str, str]:
+        """返回两个场景当前的实际供应商，未切换的场景使用启动配置。"""
+        return {
+            "wallpaper": config.provider,
+            "desktop": "kling" if config.provider == "kling" else "comfyui",
+            **db.get_production_providers(),
+        }
+
     def require_settings_token(authorization: str = "", query_token: str = "") -> None:
         header_val = authorization or (f"Bearer {query_token}" if query_token else "")
         if not settings_access.allows(header_val):
@@ -415,7 +430,7 @@ def create_app(
         transitions = manifest.get("transitions", {})
         intro = transitions.get("intro", {})
         loop = transitions.get("loop", {})
-        mode = default_generation["provider"]
+        mode = production_providers()["wallpaper"]
         return {
             "provider": mode,
             "mock_controls_enabled": mode == "mock" and config.mock_controls_enabled,
@@ -450,7 +465,20 @@ def create_app(
         require_settings_token(authorization)
         return {
             **build_debug_meta(config, default_generation),
-            "production_providers": {"wallpaper": config.provider, "desktop": desktop_generator.provider},
+            "production_providers": production_providers(),
+        }
+
+    @app.put("/api/debug/production-provider")
+    def set_production_provider(body: ProductionProviderRequest, authorization: str = Header(default="")):
+        """用授权请求 body 切换指定场景，返回两种场景当前的供应商及模拟控制状态。"""
+        require_settings_token(authorization)
+        if body.provider == "kling" and not config.kling_api_key:
+            raise HTTPException(422, "请先在后端配置可灵 API 密钥")
+        db.save_production_provider(body.scene, body.provider)
+        providers = production_providers()
+        return {
+            "production_providers": providers,
+            "mock_controls_enabled": providers["wallpaper"] == "mock" and config.mock_controls_enabled,
         }
 
     @app.post("/api/debug/generation-options")
@@ -929,7 +957,7 @@ def create_app(
             raise HTTPException(422, "请上传一张清晰的宠物正面照")
 
         selected = default_generation
-        mode = retry_job["provider"] if retry_job else selected["provider"]
+        mode = retry_job["provider"] if retry_job else production_providers()["wallpaper"]
         mock_options: dict = {}
         if mode == "mock" and config.mock_controls_enabled:
             if mock_delay_seconds is not None:
@@ -1225,8 +1253,6 @@ def create_app(
         existing = next((job for job in db.list_desktop_jobs(session_id) if job["pet_id"] == pet_id), None)
         if existing and (existing["status"] in {"queued", "running"} or existing["request_key"] == request_key):
             return {"job": serialize_desktop_job(existing)}
-        if desktop_generator.provider == "kling" and not config.kling_api_key:
-            raise HTTPException(503, "请先在后端配置可灵生成服务")
         if pet_id.startswith("preset-"):
             if photo is not None:
                 raise HTTPException(422, "上传照片请选择自定义桌宠")
@@ -1245,7 +1271,10 @@ def create_app(
 
         # 验图期间档案可能被另一个请求删除，提交前重新检查。
         pet = get_desktop_profile(session_id, pet_id)
-        job = desktop_generator.submit(session_id, pet, source, request_key or uuid.uuid4().hex)
+        provider = production_providers()["desktop"]
+        if provider == "kling" and not config.kling_api_key:
+            raise HTTPException(503, "请先在后端配置可灵生成服务")
+        job = desktop_generator.submit(session_id, pet, source, request_key or uuid.uuid4().hex, provider=provider)
         return {"job": serialize_desktop_job(job)}
 
     @app.get("/api/media/desktop-pets/{pet_id}/{version}/{slot}")

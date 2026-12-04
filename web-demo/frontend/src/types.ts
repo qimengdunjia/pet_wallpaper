@@ -143,6 +143,10 @@ export interface AppConfig {
 export type DebugProvider = "comfyui" | "kling";
 export type DebugMediaType = "image" | "video";
 export type DebugScene = "wallpaper" | "desktop";
+export interface ProductionProviders {
+  wallpaper: ProviderMode; // 网页壁纸使用的实际供应商，启动配置可指定模拟模式。
+  desktop: DebugProvider; // 桌宠使用的实际供应商。
+}
 export type DebugPreset =
   | "portrait" | "idle" | "idle-video" | "left" | "center" | "right"
   | "desktop-idle" | "desktop-drag-pose" | "desktop-idle-video" | "desktop-music" | "desktop-click" | "desktop-drag";
@@ -231,7 +235,7 @@ export interface DebugSampleSource {
 }
 
 export interface DebugMeta {
-  production_providers?: Record<DebugScene, DebugProvider | "mock">;
+  production_providers?: ProductionProviders;
   comfyui: {
     default_base_url: string;
     endpoints: string[];

@@ -125,6 +125,11 @@ CREATE TABLE IF NOT EXISTS named_generation_options (
     PRIMARY KEY (provider, species, preset, kind, name)
 );
 
+CREATE TABLE IF NOT EXISTS production_providers (
+    scene TEXT NOT NULL PRIMARY KEY CHECK (scene IN ('wallpaper', 'desktop')),
+    provider TEXT NOT NULL CHECK (provider IN ('comfyui', 'kling'))
+);
+
 CREATE TABLE IF NOT EXISTS desktop_jobs (
     session_id TEXT NOT NULL,
     pet_id TEXT NOT NULL,
@@ -254,6 +259,23 @@ class DemoDatabase:
             desktop_columns = {row["name"] for row in self._conn.execute("PRAGMA table_info(desktop_jobs)")}
             if "generation_presets_json" not in desktop_columns:
                 self._conn.execute("ALTER TABLE desktop_jobs ADD COLUMN generation_presets_json TEXT NOT NULL DEFAULT '{}'")
+
+    def get_production_providers(self) -> dict[str, str]:
+        """读取已从调试台设置的实际供应商，返回以场景为键的映射。"""
+        with self._lock:
+            return {
+                row["scene"]: row["provider"]
+                for row in self._conn.execute("SELECT scene, provider FROM production_providers")
+            }
+
+    def save_production_provider(self, scene: str, provider: str) -> None:
+        """将指定场景 scene 的实际供应商设为 provider，无返回值。"""
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT INTO production_providers (scene, provider) VALUES (?, ?) "
+                "ON CONFLICT(scene) DO UPDATE SET provider = excluded.provider",
+                (scene, provider),
+            )
 
     def get_generation_presets(self, provider: str, species: str) -> dict:
         """一次读取指定供应商和物种的所有已保存参数，返回按用途索引的快照。"""

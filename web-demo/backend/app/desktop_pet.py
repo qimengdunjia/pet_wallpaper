@@ -181,7 +181,6 @@ class DesktopPetGenerator:
         self.settings = settings
         self.db = db
         self.runner = runner
-        self.provider = "kling" if settings.provider == "kling" else "comfyui"
         self.tasks: dict[str, asyncio.Task] = {}  # 本进程中每套素材只允许一个调度协程
 
     def preset_source(self, species: str) -> bytes:
@@ -211,17 +210,17 @@ class DesktopPetGenerator:
             task.cancel()
         await asyncio.gather(*self.tasks.values(), return_exceptions=True)
 
-    def submit(self, session_id: str, pet: dict, source: bytes, request_key: str) -> dict:
-        """保存宠物参考照片并安排生成，返回会话下实际接受的任务。"""
+    def submit(self, session_id: str, pet: dict, source: bytes, request_key: str, *, provider: str) -> dict:
+        """为 session_id 下的宠物保存参考图 source，以 request_key 和 provider 建单并返回接受的任务。"""
         job_id = uuid.uuid4().hex
         folder = self.bundle_dir(session_id, pet["id"], job_id)
         folder.mkdir(parents=True)
         try:
             (folder / "source.jpg").write_bytes(source)
-            presets = self.db.get_generation_presets(self.provider, pet["species"])
+            presets = self.db.get_generation_presets(provider, pet["species"])
             snapshot = {preset: presets[preset] for preset, _ in DESKTOP_STEPS.values() if preset in presets}
             job = self.db.submit_desktop_job(
-                session_id, pet["id"], job_id, request_key, pet["species"], self.provider, snapshot,
+                session_id, pet["id"], job_id, request_key, pet["species"], provider, snapshot,
             )
         except Exception:
             shutil.rmtree(folder, ignore_errors=True)

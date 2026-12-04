@@ -18,6 +18,7 @@ import type {
   PetProfile,
   GenerationOptions,
   KlingVideoParams,
+  ProductionProviders,
   Species,
 } from "@/types";
 
@@ -247,6 +248,18 @@ export function buildDebugMediaUrl(url: string, token: string): string {
 export function fetchDebugMeta(token: string): Promise<DebugMeta> {
   return requestJson<DebugMeta>("/api/debug/meta", {
     headers: { Authorization: `Bearer ${token}` },
+  });
+}
+
+/** 将 scene 的实际生成切换到 provider，返回两个场景当前的供应商和模拟控制状态。 */
+export function setProductionProvider(token: string, scene: DebugScene, provider: DebugProvider): Promise<{
+  production_providers: ProductionProviders;
+  mock_controls_enabled: boolean;
+}> {
+  return requestJson("/api/debug/production-provider", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+    body: JSON.stringify({ scene, provider }),
   });
 }
 
