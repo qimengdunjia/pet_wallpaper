@@ -12,8 +12,7 @@ import pytest
 from app.comfyui import ComfyUIGenerationProvider
 from app.comfyui_workflows import OUTPUT_NODE
 from app.config import Settings
-from app.debug_runner import SaveGenerationPresetRequest
-from app.decoration import PORTRAIT_IMAGE_SIZE
+from app.decoration import PORTRAIT_IMAGE_SIZE, styled_idle_prompt
 from app.generation_settings import default_generation_settings
 
 PRIMARY = "http://primary:8188"
@@ -29,13 +28,10 @@ def test_confirmed_decoration_uses_original_photo_for_idle_and_idle_for_all_vide
     generation = default_generation_settings("comfyui")
     if with_saved_presets:
         generation["presets"] = {
-            slot: SaveGenerationPresetRequest(
-                provider="comfyui", species="dog", media_type=kind, preset=slot, params=params,
-            ).production_params()
-            for slot, kind, params in [
-                ("idle", "image", {"prompt": "已保存的待机图", "steps": 12, "width": 1280, "height": 720}),
-                ("left", "video", {"prompt": "已保存的左侧动作", "fps": 20, "seed": 77, "output_width": 1280}),
-            ]
+            "portrait": {"prompt": "单独保存的正面照"},
+            "idle": {"steps": 12, "width": 1280, "height": 720},
+            "left": {"prompt": "单独保存的左侧动作"},
+            "right": {"fps": 20, "seed": 77, "output_width": 1280},
         }
 
     async def run():
@@ -63,11 +59,14 @@ def test_confirmed_decoration_uses_original_photo_for_idle_and_idle_for_all_vide
                         assert (conditioning["width"], conditioning["height"]) == PORTRAIT_IMAGE_SIZE
                         assert conditioning["prompt"].startswith("<Picture 1> 为宠物参考图。")
                         assert conditioning["prompt"].count("<Picture 1> 为宠物参考图") == 1
-                        assert "1:1 正方形" in conditioning["prompt"]
-                        assert "只露出头部、颈部和上半身胸部" in conditioning["prompt"]
-                        assert "#00FF00" not in conditioning["prompt"]
-                        assert "#000000" not in conditioning["prompt"]
-                        assert "#A3CEF7" in conditioning["prompt"]
+                        if with_saved_presets:
+                            assert "单独保存的正面照" in conditioning["prompt"]
+                        else:
+                            assert "1:1 正方形" in conditioning["prompt"]
+                            assert "只露出头部、颈部和上半身胸部" in conditioning["prompt"]
+                            assert "#00FF00" not in conditioning["prompt"]
+                            assert "#000000" not in conditioning["prompt"]
+                            assert "#A3CEF7" in conditioning["prompt"]
                     else:
                         expected_size = (1280, 720) if with_saved_presets else (2560, 1440)
                         assert (conditioning["width"], conditioning["height"]) == expected_size
@@ -75,13 +74,20 @@ def test_confirmed_decoration_uses_original_photo_for_idle_and_idle_for_all_vide
                         assert graph["accessory_reference"]["inputs"]["image"] == "bow-tie.webp"
                         assert "#FADEE4" in conditioning["prompt"]
                         if with_saved_presets:
-                            assert "已保存的待机图" in conditioning["prompt"]
+                            assert conditioning["prompt"] == styled_idle_prompt(
+                                generation["prompts"]["dog"]["image"], {"background": "pink", "accessory": "bow-tie"}, "dog",
+                            )
                             assert graph["sample"]["inputs"]["steps"] == 12
                 else:
                     assert graph["reference"]["inputs"]["image"] == "idle.png [output]"
                     assert conditioning["first_frame"] == conditioning["last_frame"]
                     if stage == "left" and with_saved_presets:
-                        assert "已保存的左侧动作" in conditioning["prompt"]
+                        assert "单独保存的左侧动作" in conditioning["prompt"]
+                        assert graph["noise"]["inputs"]["noise_seed"] == int("abcdef123456", 16) + 55
+                        assert graph["video"]["inputs"]["fps"] == 24
+                        assert graph["scale_frames"]["inputs"]["width"] == 1920
+                    if stage == "right" and with_saved_presets:
+                        assert "狗狗右侧交互壁纸" in conditioning["prompt"]
                         assert graph["noise"]["inputs"]["noise_seed"] == 77
                         assert graph["video"]["inputs"]["fps"] == 20
                         assert graph["scale_frames"]["inputs"]["width"] == 1280

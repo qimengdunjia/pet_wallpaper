@@ -465,7 +465,7 @@ def test_saved_presets_reach_new_kling_wallpaper_and_survive_restart(kling_stub)
     """从保存接口到正式供应商请求，验证用途、装扮和任务快照。"""
     settings, stub = kling_stub
     settings = replace(settings, settings_password="preset-test")
-    route = "/api/debug/generation-preset"
+    route = "/api/debug/generation-options"
     left = {"provider": "kling", "media_type": "video", "preset": "left", "species": "cat"}
     idle = {"provider": "kling", "media_type": "image", "preset": "idle", "species": "cat"}
     photo = (settings.assets_dir / "samples" / "cat" / "sample-upload.jpg").read_bytes()
@@ -480,19 +480,27 @@ def test_saved_presets_reach_new_kling_wallpaper_and_survive_restart(kling_stub)
         ))
 
     with TestClient(app()) as client:
-        left_settings = {**left, "params": {
-            "prompt": "保存的左侧动作", "model": "kling-4.0", "duration": 7, "resolution": "720p",
-        }}
-        assert client.put(route, json=left_settings).status_code == 401
+        assert client.put(route, json={**left, "prompt": "保存的左侧动作"}).status_code == 401
         auth = unlock(client)
-        invalid = {**left_settings, "params": {**left_settings["params"], "last_frame_mode": "custom"}}
+        invalid = {**left, "params": {"last_frame_mode": "custom"}}
         assert client.put(route, headers=auth, json=invalid).status_code == 422
-        assert client.put(route, headers=auth, json=left_settings).status_code == 200
+        assert client.put(route, headers=auth, json={**left, "prompt": "保存的左侧动作", "params": {}}).status_code == 422
+        prompt_saved = client.put(route, headers=auth, json={**left, "prompt": "保存的左侧动作"})
+        assert prompt_saved.status_code == 200
+        assert prompt_saved.json()["params"]["duration"] == settings.kling_video_duration
+        params_saved = client.put(route, headers=auth, json={**left, "params": {
+            "model": "kling-4.0", "duration": 7, "resolution": "720p", "prompt": "参数里的文字应忽略",
+        }})
+        assert params_saved.status_code == 200
+        assert params_saved.json()["prompt"] == "保存的左侧动作"
+        for named in ({"prompt": "另存的左侧动作"}, {"params": {"duration": 11}}):
+            assert client.put(route, headers=auth, json={**left, "name": "测试备用", **named}).status_code == 200
+        assert client.put(route, headers=auth, json={**idle, "prompt": "保存的待机图 #A3CEF7（浅蓝色）"}).status_code == 200
         assert client.put(route, headers=auth, json={**idle, "params": {
-            "prompt": "保存的待机图 #A3CEF7（浅蓝色）", "model_name": "kling-4.0", "resolution": "4k",
+            "model_name": "kling-4.0", "resolution": "4k",
         }}).status_code == 200
         assert client.put(route, headers=auth, json={
-            **idle, "preset": "portrait", "params": {"prompt": "保存的正面照", "aspect_ratio": "1:1"},
+            **idle, "preset": "portrait", "prompt": "保存的正面照",
         }).status_code == 200
         pet_id = client.post("/api/pets", json={"species": "cat"}).json()["pet"]["id"]
         response = client.post(
@@ -505,19 +513,17 @@ def test_saved_presets_reach_new_kling_wallpaper_and_survive_restart(kling_stub)
 
     with TestClient(app()) as client:
         auth = unlock(client)
-        loaded = client.post("/api/debug/preset-prompt", headers=auth, json=left).json()
-        assert loaded["saved"] and loaded["prompt"] == "保存的左侧动作"
-        assert loaded["recommended_params"]["duration"] == 7
-        other = client.post("/api/debug/preset-prompt", headers=auth, json={**left, "species": "dog"}).json()
-        assert not other.get("saved")
-        idle_loaded = client.post("/api/debug/preset-prompt", headers=auth, json={
-            **idle, "background": "pink", "accessory": "glasses",
-        }).json()
-        assert idle_loaded["background"] == "blue"
-        assert idle_loaded["secondary_source"] is None
+        loaded = client.post(route, headers=auth, json=left).json()
+        assert loaded["prompt"] == "保存的左侧动作"
+        assert loaded["params"]["duration"] == 7
+        assert loaded["named"]["prompt"]["测试备用"] == "另存的左侧动作"
+        assert loaded["named"]["params"]["测试备用"]["duration"] == 11
+        other = client.post(route, headers=auth, json={**left, "species": "dog"}).json()
+        assert "狗狗" in other["prompt"] and other["named"] == {"prompt": {}, "params": {}}
+        idle_loaded = client.post(route, headers=auth, json=idle).json()
         assert "#A3CEF7" in idle_loaded["prompt"]
-        updated = {**left_settings, "params": {**left_settings["params"], "prompt": "后来更新的动作", "duration": 5}}
-        assert client.put(route, headers=auth, json=updated).status_code == 200
+        assert client.put(route, headers=auth, json={**left, "prompt": "后来更新的动作"}).status_code == 200
+        assert client.put(route, headers=auth, json={**left, "params": {"duration": 5}}).status_code == 200
         response = client.post("/api/generations/confirm", json={"choices": [
             {"job_id": job_id, "background": "pink", "accessory": "glasses"},
         ]})

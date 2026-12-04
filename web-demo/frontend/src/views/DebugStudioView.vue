@@ -2,17 +2,19 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import backIcon from "@/assets/mastergo/back-chevron.svg";
+import GenerationOptionSave from "@/components/GenerationOptionSave.vue";
 import {
   ApiError,
   buildDebugMediaUrl,
   cancelDebugRun,
   deleteDebugRun,
   fetchDebugMeta,
-  fetchDebugPresetPrompt,
+  fetchGenerationOptions,
+  formatDebugPrompt,
   fetchDebugRun,
   fetchDebugRuns,
   inspectDebugComfyUI,
-  saveDebugGenerationPreset,
+  saveGenerationOption,
   submitDebugRun,
   unlockGenerationSettings,
 } from "@/lib/api";
@@ -25,13 +27,11 @@ import type {
   DebugMediaOutput,
   DebugMediaType,
   DebugMeta,
-  DebugPreset,
+  GenerationOptions,
   DebugProvider,
   DebugRun,
   DebugScene,
   DesktopPetSpecies,
-  DecorationAccessory,
-  DecorationBackground,
   KlingImageParams,
   KlingVideoParams,
 } from "@/types";
@@ -86,24 +86,11 @@ const desktopVideoPresets = reactive<Record<DebugProvider, DesktopVideoPreset>>(
   kling: "desktop-music",
 });
 const desktopVideoPreset = computed(() => desktopVideoPresets[provider.value]);
-const presetBackground = ref<DecorationBackground>("blue");
-const presetAccessory = ref<DecorationAccessory>("none");
-const includeDecorationConstraint = ref(true);
-const applyingPreset = ref(false);
-interface AppliedKlingPreset {
-  provider: "kling";
-  media_type: DebugMediaType;
-  preset: DebugPreset;
-  species: DesktopPetSpecies;
-  background: DecorationBackground;
-  accessory: DecorationAccessory;
-  include_decoration_constraint: boolean;
-  prompt: string;
-  source_prompt?: string; // 保存原文，避免将 3.0 展示用的自然语言再次当作源模板。
-  model_name: string;
-  last_frame_mode?: KlingVideoParams["last_frame_mode"];
-}
-let presetSyncSeq = 0;
+const generationOptions = ref<GenerationOptions | null>(null);
+const loadedPrompt = ref<{ prompt: string; source: string } | null>(null); // 保留格式转换前的提示词。
+const loadingOptions = ref(false);
+let optionsEpoch = 0; // 动物和用途切换后丢弃旧请求。
+let promptFormatEpoch = 0;
 
 function createImageSelection(): ImageSelection {
   return { file: null, source: null, previewUrl: "", label: "" };
@@ -146,7 +133,7 @@ function createSceneDraft(targetScene: DebugScene = "wallpaper") {
     fps: 24,
     duration_seconds: 4,
     model_frames: null,
-    seed: 49,
+    seed: isDesk ? 49 : null,
     sampler_name: "lcm",
     sigmas: "1.0, 0.972973, 0.923077, 0.8, 0.571429, 0.333333, 0.0",
     upscale_method: "bicubic",
@@ -190,7 +177,6 @@ function createSceneDraft(targetScene: DebugScene = "wallpaper") {
     videoPrimary: createImageSelection(),
     videoSecondary: createImageSelection(),
     advancedJson: { comfyImage: "", comfyVideo: "", klingImage: "", klingVideo: "" },
-    appliedKlingPresets: {} as Partial<Record<DebugMediaType, AppliedKlingPreset>>,
     presetLabels: {} as Partial<Record<`${DebugProvider}:${DebugMediaType}`, string>>,
     species: "cat" as DesktopPetSpecies,
   };
@@ -208,7 +194,6 @@ const imagePrimary = computed(() => draft.value.imagePrimary);
 const imageSecondary = computed(() => draft.value.imageSecondary);
 const videoPrimary = computed(() => draft.value.videoPrimary);
 const videoSecondary = computed(() => draft.value.videoSecondary);
-const appliedKlingPresets = computed(() => draft.value.appliedKlingPresets);
 const advancedJson = computed(() => draft.value.advancedJson);
 const presetSpecies = computed({
   get: () => draft.value.species,
@@ -225,7 +210,8 @@ const selectedRunId = ref<string | null>(null);
 const filterProvider = ref<"all" | DebugProvider>("all");
 const filterMedia = ref<"all" | DebugMediaType>("all");
 const submitting = ref(false);
-const savingPreset = ref(false);
+const savingOption = ref(false);
+const saveErrors = reactive({ prompt: "", params: "" });
 const submitError = ref("");
 const payloadExpanded = ref(false);
 const videoLoop = ref(true);
@@ -244,10 +230,12 @@ const presetTarget = computed(() => ({
   preset: isDesktop.value ? desktopPreset.value : mediaType.value === "image" ? imagePresetKind.value : videoPresetKind.value,
   species: presetSpecies.value,
 }));
-const savedPreset = computed(() => meta.value?.saved_presets?.some(([savedProvider, savedSpecies, savedSlot]) =>
-  savedProvider === provider.value && savedSpecies === presetSpecies.value && savedSlot === presetTarget.value.preset,
-) ?? false);
+const optionsKey = computed(() => [provider.value, presetTarget.value.preset, presetSpecies.value].join(":"));
+const optionsBusy = computed(() => loadingOptions.value || !generationOptions.value || savingOption.value || submitting.value);
+let restoredTarget: typeof presetTarget.value | undefined;
+let pendingVideoTailTarget: typeof presetTarget.value | undefined; // 切换媒体后，保留历史图作为尾帧的操作。
 const productionProvider = computed(() => meta.value?.production_providers?.[scene.value]);
+const allowActiveOptions = computed(() => !isDesktop.value && productionProvider.value === provider.value);
 const isDragVideo = computed(() => isDesktop.value && desktopPreset.value === "desktop-drag");
 const klingTailMode = computed(() => isDragVideo.value ? "same" : klingVideo.value.last_frame_mode);
 const activePresetLabel = computed(() => draft.value.presetLabels[`${provider.value}:${mediaType.value}`] || "");
@@ -364,8 +352,6 @@ const selectedRun = computed(
 
 function switchScene(next: DebugScene) {
   if (next === scene.value) return;
-  presetSyncSeq += 1;
-  applyingPreset.value = false;
   scene.value = next;
   submitError.value = "";
   payloadExpanded.value = false;
@@ -461,30 +447,8 @@ function handleAuthExpired(err: unknown): boolean {
 
 function applyDefaultsFromMeta(data: DebugMeta) {
   const wall = sceneDrafts.wallpaper;
-  const desktop = sceneDrafts.desktop;
-  Object.assign(wall.comfyImage, data.comfyui.image_defaults);
-  Object.assign(wall.comfyVideo, data.comfyui.video_defaults);
-  Object.assign(wall.klingImage, data.kling.image_defaults);
-  Object.assign(wall.klingVideo, data.kling.video_defaults);
-  Object.assign(desktop.comfyImage, data.comfyui.image_defaults, { prompt: "", width: 1024, height: 1024 });
-  Object.assign(desktop.comfyVideo, data.comfyui.video_defaults, {
-    prompt: "",
-    sample_width: 384,
-    sample_height: 384,
-    output_width: 384,
-    output_height: 384,
-  });
-  Object.assign(desktop.klingImage, data.kling.image_defaults, { prompt: "" });
-  Object.assign(desktop.klingVideo, data.kling.video_defaults, { prompt: "" });
-  for (const media of ["image", "video"] as const) delete desktop.appliedKlingPresets[media];
-  desktop.presetLabels = {};
-  delete wall.appliedKlingPresets.image;
-  wall.appliedKlingPresets.video = {
-    provider: "kling", media_type: "video", preset: "idle-video", species: "cat",
-    background: "blue", accessory: "none", include_decoration_constraint: false,
-    prompt: wall.klingVideo.prompt, source_prompt: data.prompts.cat.idle,
-    model_name: wall.klingVideo.model, last_frame_mode: wall.klingVideo.last_frame_mode,
-  };
+  const initialProvider = data.production_providers?.wallpaper;
+  if (initialProvider === "comfyui" || initialProvider === "kling") provider.value = initialProvider;
 
   if (!wall.imagePrimary.source && !wall.imagePrimary.file && data.samples.length > 0) {
     const first = data.samples[0];
@@ -505,7 +469,6 @@ async function initializeStudio() {
     const [loadedMeta, loadedRuns] = await Promise.all([fetchDebugMeta(token), fetchDebugRuns(token)]);
     meta.value = loadedMeta;
     applyDefaultsFromMeta(loadedMeta);
-    if (savedPreset.value) void applyPreset(true);
     runs.value = loadedRuns;
     if (loadedRuns.length > 0 && !selectedRunId.value) {
       selectedRunId.value = loadedRuns[0].id;
@@ -559,124 +522,78 @@ async function probeComfy(silent = false) {
   }
 }
 
-function setPromptForTarget(targetProvider: DebugProvider, targetMedia: DebugMediaType, prompt: string) {
-  if (targetProvider === "comfyui") {
-    if (targetMedia === "image") comfyImage.value.prompt = prompt;
-    else comfyVideo.value.prompt = prompt;
-  } else if (targetMedia === "image") {
-    klingImage.value.prompt = prompt;
+const parameterField = computed(() => {
+  if (provider.value === "comfyui") return mediaType.value === "image" ? "comfyImage" : "comfyVideo";
+  return mediaType.value === "image" ? "klingImage" : "klingVideo";
+});
+
+function displayParameters(values: Record<string, unknown>) {
+  const field = parameterField.value;
+  const { custom_workflow, extra_payload, extra_settings, ...params } = values;
+  Object.assign(draft.value[field], params);
+  const advanced = custom_workflow ?? extra_payload ?? extra_settings;
+  advancedJson.value[field] = advanced ? JSON.stringify(advanced, null, 2) : "";
+}
+
+function displayPrompt(prompt: string, source = prompt) {
+  promptFormatEpoch += 1;
+  activePrompt.value = prompt;
+  loadedPrompt.value = { prompt, source };
+}
+
+function selectSavedOption(kind: "prompt" | "params", name: string) {
+  const options = generationOptions.value;
+  if (!options) return;
+  saveErrors[kind] = "";
+  if (kind === "prompt") {
+    const named = options.named.prompt[name];
+    if (name && typeof named === "string") displayPrompt(named);
+    else displayPrompt(options.prompt, options.source_prompt);
+    void syncKlingPrompt();
   } else {
-    klingVideo.value.prompt = prompt;
+    displayParameters(name && Object.hasOwn(options.named.params, name) ? options.named.params[name] : options.params);
   }
 }
 
-async function applyPreset(silent = false) {
-  if (!systemState.settingsToken || applyingPreset.value) return;
-  applyingPreset.value = true;
-  const seq = ++presetSyncSeq;
+async function loadGenerationOptions() {
+  const token = systemState.settingsToken;
   const target = presetTarget.value;
-  const baseRequest = {
-    ...target,
-    background: presetBackground.value,
-    accessory: presetAccessory.value,
-    include_decoration_constraint: includeDecorationConstraint.value,
-  };
-  const modelName = baseRequest.media_type === "image" ? klingImage.value.model_name : klingVideo.value.model;
-  const tailMode = baseRequest.media_type === "video" ? klingTailMode.value : undefined;
+  const epoch = ++optionsEpoch;
+  generationOptions.value = null;
+  saveErrors.prompt = "";
+  saveErrors.params = "";
+  if (!token || !isUnlocked.value) {
+    loadingOptions.value = false;
+    return;
+  }
+  if (restoredTarget !== target) displayPrompt("");
+  loadingOptions.value = true;
+  submitError.value = "";
   try {
-    const res = await fetchDebugPresetPrompt(systemState.settingsToken, {
-      ...baseRequest,
-      model_name: baseRequest.provider === "kling" ? modelName : undefined,
-      last_frame_mode: baseRequest.provider === "kling" ? tailMode : undefined,
-    });
-    if (seq !== presetSyncSeq || presetTarget.value !== target) return;
-    setPromptForTarget(baseRequest.provider, baseRequest.media_type, res.prompt);
-    draft.value.presetLabels[`${baseRequest.provider}:${baseRequest.media_type}`] = res.preset_label;
-    if (res.saved) {
-      const field = baseRequest.provider === "comfyui"
-        ? baseRequest.media_type === "image" ? "comfyImage" : "comfyVideo"
-        : baseRequest.media_type === "image" ? "klingImage" : "klingVideo";
-      Object.assign(draft.value[field], res.recommended_params);
-      advancedJson.value[field] = "";
-      delete appliedKlingPresets.value[baseRequest.media_type];
-      if (res.background) {
-        presetBackground.value = res.background;
-        presetAccessory.value = "none";
-      }
-    } else if (baseRequest.provider === "kling") {
-      appliedKlingPresets.value[baseRequest.media_type] = {
-        ...baseRequest, provider: "kling", prompt: res.prompt, source_prompt: res.source_prompt,
-        model_name: modelName, last_frame_mode: tailMode,
-      };
+    const options = await fetchGenerationOptions(token, target);
+    if (!studioActive || epoch !== optionsEpoch || target !== presetTarget.value) return;
+    generationOptions.value = options;
+    if (restoredTarget === target) return;
+    displayParameters(options.params);
+    displayPrompt(options.prompt, options.source_prompt);
+    if (pendingVideoTailTarget === target) {
+      pendingVideoTailTarget = undefined;
+      setCustomVideoTail();
     }
-
-    const rec = res.recommended_params || {};
-    if (baseRequest.provider === "comfyui" && baseRequest.media_type === "image") {
-      if (typeof rec.width === "number") comfyImage.value.width = rec.width;
-      if (typeof rec.height === "number") comfyImage.value.height = rec.height;
-    } else if (baseRequest.provider === "comfyui" && baseRequest.media_type === "video") {
-      if (typeof rec.sample_width === "number") comfyVideo.value.sample_width = rec.sample_width;
-      if (typeof rec.sample_height === "number") comfyVideo.value.sample_height = rec.sample_height;
-      if (typeof rec.output_width === "number") comfyVideo.value.output_width = rec.output_width;
-      if (typeof rec.output_height === "number") comfyVideo.value.output_height = rec.output_height;
-      if (typeof rec.duration_seconds === "number") comfyVideo.value.duration_seconds = rec.duration_seconds;
-    } else if (baseRequest.provider === "kling" && baseRequest.media_type === "image") {
-      if (typeof rec.aspect_ratio === "string") klingImage.value.aspect_ratio = rec.aspect_ratio;
-    } else if (baseRequest.provider === "kling" && baseRequest.media_type === "video") {
-      if (typeof rec.duration === "number") klingVideo.value.duration = rec.duration;
+    draft.value.presetLabels[`${target.provider}:${target.media_type}`] = options.label;
+    if (target.media_type === "image" && !imagePrimary.value.file &&
+      (!imagePrimary.value.source || imagePrimary.value.source.startsWith("sample:"))) {
+      const sample = meta.value?.samples.find((item) => item.id === `sample:${target.species}`);
+      if (sample) setSelectionSource(imagePrimary.value, sample.id, sample.url, sample.label);
+      else clearSelection(imagePrimary.value);
     }
-
-    if (baseRequest.media_type === "image") {
-      if (isDesktop.value && !imagePrimary.value.file &&
-        (!imagePrimary.value.source || imagePrimary.value.source.startsWith("sample:"))) {
-        const sample = meta.value?.samples.find((item) => item.id === `sample:${baseRequest.species}`);
-        if (sample) setSelectionSource(imagePrimary.value, sample.id, sample.url, sample.label);
-        else clearSelection(imagePrimary.value);
-      }
-      if (res.secondary_source && meta.value) {
-        const acc = meta.value.accessories.find((a) => a.source === res.secondary_source);
-        setSelectionSource(
-          imageSecondary.value,
-          res.secondary_source,
-          acc?.thumbnail_url || "",
-          acc ? `配饰：${acc.label}` : res.secondary_source,
-        );
-      } else {
-        clearSelection(imageSecondary.value);
-      }
-    }
-    if (!silent) showToast(`已套用预设：${res.preset_label}`, "success", 2200);
   } catch (err) {
-    if (seq === presetSyncSeq && !handleAuthExpired(err)) {
-      showToast(err instanceof Error ? err.message : "套用预设失败", "error");
+    if (studioActive && epoch === optionsEpoch && !handleAuthExpired(err)) {
+      submitError.value = err instanceof Error ? err.message : "读取生成设置失败";
     }
   } finally {
-    if (seq === presetSyncSeq) {
-      applyingPreset.value = false;
-      if (provider.value !== baseRequest.provider || mediaType.value !== baseRequest.media_type) fillDesktopDefault();
-      void syncKlingPresetPromptOnModelChange();
-    }
+    if (epoch === optionsEpoch) loadingOptions.value = false;
   }
-}
-
-function fillDesktopDefault() {
-  if (isDesktop.value && isUnlocked.value && !activePrompt.value.trim()) void applyPreset(true);
-}
-
-function selectDesktopImagePreset(preset: DesktopImagePreset) {
-  desktopImagePresets[provider.value] = preset;
-  void applyPreset(true);
-}
-
-function selectDesktopVideoPreset(preset: DesktopVideoPreset) {
-  desktopVideoPresets[provider.value] = preset;
-  submitError.value = "";
-  void applyPreset(true);
-}
-
-function selectPresetSpecies(species: DesktopPetSpecies) {
-  presetSpecies.value = species;
-  if (isDesktop.value) void applyPreset(true);
 }
 
 function randomizeSeed() {
@@ -748,6 +665,7 @@ function currentParams(): Record<string, unknown> {
       ...comfyVideo.value,
       use_same_last_frame: isDragVideo.value || comfyVideo.value.use_same_last_frame,
       model_frames: comfyVideo.value.model_frames ? Number(comfyVideo.value.model_frames) : null,
+      seed: typeof comfyVideo.value.seed === "number" ? comfyVideo.value.seed : null,
       custom_workflow: parseOptionalJson(advancedJson.value.comfyVideo, "自定义 Workflow JSON"),
     };
   }
@@ -757,45 +675,50 @@ function currentParams(): Record<string, unknown> {
       extra_payload: parseOptionalJson(advancedJson.value.klingImage, "附加请求参数 JSON"),
     };
   }
-  const preset = appliedKlingPresets.value.video;
-  const source = klingVideo.value.auto_format_prompt && preset?.prompt === klingVideo.value.prompt
-    ? preset.source_prompt
-    : undefined;
   return {
     ...klingVideo.value,
     last_frame_mode: klingTailMode.value,
-    prompt: source ?? klingVideo.value.prompt,
+    prompt: klingVideo.value.auto_format_prompt ? promptSource() : klingVideo.value.prompt,
     extra_settings: parseOptionalJson(advancedJson.value.klingVideo, "附加视频设置 JSON"),
   };
 }
 
-async function handleSavePreset() {
-  if (!systemState.settingsToken || savingPreset.value || applyingPreset.value || submitting.value) return;
-  submitError.value = "";
-  savingPreset.value = true;
+function promptSource() {
+  return loadedPrompt.value?.prompt === activePrompt.value ? loadedPrompt.value.source : activePrompt.value;
+}
+
+async function handleSaveOption(kind: "prompt" | "params", name?: string) {
+  const token = systemState.settingsToken;
+  if (!token || optionsBusy.value) return false;
   const target = presetTarget.value;
+  saveErrors[kind] = "";
+  if (kind === "prompt" && !promptSource().trim()) {
+    saveErrors.prompt = "请输入提示词";
+    return false;
+  }
+  savingOption.value = true;
   try {
-    await saveDebugGenerationPreset(systemState.settingsToken, {
-      ...target, background: presetBackground.value, params: currentParams(),
+    const { prompt: _prompt, ...params } = kind === "params" ? currentParams() : {};
+    const options = await saveGenerationOption(token, {
+      ...target, name, ...(kind === "prompt" ? { prompt: promptSource() } : { params }),
     });
-    if (meta.value) {
-      const saved = meta.value.saved_presets ?? (meta.value.saved_presets = []);
-      if (!saved.some(([p, s, slot]) => p === target.provider && s === target.species && slot === target.preset)) {
-        saved.push([target.provider, target.species, target.preset]);
-      }
+    if (target === presetTarget.value && studioActive) {
+      generationOptions.value = options;
     }
-    showToast("生成设置已保存", "success");
+    showToast(kind === "prompt" ? "提示词已保存" : "参数已保存", "success");
+    return true;
   } catch (err) {
-    if (!handleAuthExpired(err)) {
-      submitError.value = err instanceof Error ? err.message : "保存生成设置失败";
+    if (!handleAuthExpired(err) && target === presetTarget.value) {
+      saveErrors[kind] = err instanceof Error ? err.message : "保存失败";
     }
+    return false;
   } finally {
-    savingPreset.value = false;
+    savingOption.value = false;
   }
 }
 
 async function handleSubmit() {
-  if (!systemState.settingsToken || submitting.value || applyingPreset.value || savingPreset.value) return;
+  if (!systemState.settingsToken || optionsBusy.value) return;
   submitError.value = "";
 
   const primary = activePrimary.value;
@@ -810,6 +733,7 @@ async function handleSubmit() {
   let paramsPayload: Record<string, unknown>;
   try {
     paramsPayload = currentParams();
+    if (provider.value === "comfyui" && mediaType.value === "video") paramsPayload.seed ??= 49;
   } catch (err) {
     submitError.value = err instanceof Error ? err.message : "参数解析失败";
     return;
@@ -839,7 +763,7 @@ async function handleSubmit() {
       provider: provider.value,
       mediaType: mediaType.value,
       scene: scene.value,
-      preset: isDesktop.value ? desktopPreset.value : undefined,
+      preset: presetTarget.value.preset,
       params: paramsPayload,
       presetLabel: label,
       primaryFile: primary.file,
@@ -893,6 +817,11 @@ async function handleDeleteRun(run: DebugRun) {
   }
 }
 
+function setCustomVideoTail() {
+  if (provider.value === "comfyui") comfyVideo.value.use_same_last_frame = false;
+  else klingVideo.value.last_frame_mode = "custom";
+}
+
 function useOutputAsImage(
   run: DebugRun,
   output: DebugMediaOutput,
@@ -900,6 +829,7 @@ function useOutputAsImage(
   slot: "primary" | "secondary",
 ) {
   if (!output.source_ref) return;
+  const previousTarget = presetTarget.value;
   mediaType.value = targetMedia;
   if (isDesktop.value && slot === "primary") {
     if (targetMedia === "video") {
@@ -908,9 +838,9 @@ function useOutputAsImage(
         : desktopVideoPreset.value === "desktop-drag" ? "desktop-music" : desktopVideoPreset.value;
       if (provider.value === "comfyui" && !usesDragPose) comfyVideo.value.use_same_last_frame = true;
       if (provider.value === "kling" && !usesDragPose) klingVideo.value.last_frame_mode = "same";
-      if (nextPreset !== desktopVideoPreset.value || !activePrompt.value.trim()) selectDesktopVideoPreset(nextPreset);
+      desktopVideoPresets[provider.value] = nextPreset;
     } else if (run.preset !== "desktop-drag-pose") {
-      selectDesktopImagePreset("desktop-drag-pose");
+      desktopImagePresets[provider.value] = "desktop-drag-pose";
     }
   }
   const target =
@@ -928,8 +858,8 @@ function useOutputAsImage(
     `调试产出 #${run.id.slice(0, 6)} (${output.width}×${output.height})`,
   );
   if (targetMedia === "video" && slot === "secondary") {
-    if (provider.value === "comfyui") comfyVideo.value.use_same_last_frame = false;
-    else klingVideo.value.last_frame_mode = "custom";
+    if (presetTarget.value !== previousTarget || loadingOptions.value) pendingVideoTailTarget = presetTarget.value;
+    else setCustomVideoTail();
   }
   const slotName =
     targetMedia === "image"
@@ -944,8 +874,6 @@ function useOutputAsImage(
 
 function restoreRunToForm(run: DebugRun) {
   switchScene(run.scene ?? "wallpaper");
-  presetSyncSeq += 1;
-  applyingPreset.value = false;
   provider.value = run.provider;
   mediaType.value = run.media_type;
   const legacyDrag = isDesktop.value && !run.preset && run.media_type === "video"
@@ -957,12 +885,15 @@ function restoreRunToForm(run: DebugRun) {
       run.preset ? slot.id === run.preset : run.preset_label.startsWith(`桌宠 · ${slot.label}`),
     );
     desktopVideoPresets[run.provider] = matchingSlot?.id ?? "desktop-music";
+  } else if (run.media_type === "image") {
+    imagePresetKind.value = run.preset === "portrait" || (!run.preset && run.preset_label.startsWith("正面照")) ? "portrait" : "idle";
+  } else {
+    videoPresetKind.value = wallpaperVideoSlots.find((slot) => slot.id === run.preset)?.id ?? "idle-video";
   }
+  restoredTarget = legacyDrag ? undefined : presetTarget.value;
+  displayPrompt("");
   draft.value.presetLabels[`${run.provider}:${run.media_type}`] = run.preset_label || "";
   const p = run.params || {};
-  if (run.provider === "kling") {
-    delete appliedKlingPresets.value[run.media_type];
-  }
 
   if (run.provider === "comfyui" && run.media_type === "image") {
     const { custom_workflow, ...rest } = p as Record<string, unknown>;
@@ -984,7 +915,7 @@ function restoreRunToForm(run: DebugRun) {
 
   if (legacyDrag) {
     // 旧拖动任务是从待机起动，回填时重新应用悬空版本，避免把旧待机图写进拖动槽位。
-    void applyPreset(true);
+    void loadGenerationOptions();
     showToast("已回填参数，请选择拖动姿势图", "info", 2200);
     return;
   }
@@ -1072,47 +1003,36 @@ function stopPolling() {
   }
 }
 
-async function syncKlingPresetPromptOnModelChange() {
-  if (!systemState.settingsToken || applyingPreset.value || provider.value !== "kling") return;
-  const targetMedia = mediaType.value;
-  const last = appliedKlingPresets.value[targetMedia];
-  if (!last) return;
-  if (activePrompt.value !== last.prompt) return;
-
-  const modelName = targetMedia === "image" ? klingImage.value.model_name : klingVideo.value.model;
-  const tailMode = targetMedia === "video" ? klingTailMode.value : undefined;
-  if (last.model_name === modelName && last.last_frame_mode === tailMode) return;
-  const seq = ++presetSyncSeq;
-  const targetPromptBefore = last.prompt;
+async function syncKlingPrompt() {
+  const token = systemState.settingsToken;
+  const loaded = loadedPrompt.value;
+  if (!token || loadingOptions.value || provider.value !== "kling" || !loaded?.source || activePrompt.value !== loaded.prompt) return;
+  const isImage = mediaType.value === "image";
+  const params = isImage ? klingImage.value : klingVideo.value;
+  if (!params.auto_format_prompt) return;
+  const seq = ++promptFormatEpoch;
+  const target = presetTarget.value;
   try {
-    const res = await fetchDebugPresetPrompt(systemState.settingsToken, {
-      provider: last.provider, media_type: last.media_type, preset: last.preset,
-      species: last.species, background: last.background, accessory: last.accessory,
-      include_decoration_constraint: last.include_decoration_constraint,
-      source_prompt: last.source_prompt, model_name: modelName, last_frame_mode: tailMode, use_saved: false,
+    const result = await formatDebugPrompt(token, {
+      prompt: loaded.source,
+      media_type: target.media_type,
+      model_name: isImage ? klingImage.value.model_name : klingVideo.value.model,
+      last_frame_mode: isImage ? undefined : klingTailMode.value,
     });
-    if (seq !== presetSyncSeq || provider.value !== "kling" || mediaType.value !== targetMedia) return;
-    if (targetMedia === "image" ? klingImage.value.model_name !== modelName
-      : klingVideo.value.model !== modelName || klingTailMode.value !== tailMode) return;
-    if (activePrompt.value !== targetPromptBefore) return;
-    setPromptForTarget("kling", targetMedia, res.prompt);
-    appliedKlingPresets.value[targetMedia] = {
-      ...last, prompt: res.prompt, source_prompt: res.source_prompt ?? last.source_prompt,
-      model_name: modelName, last_frame_mode: tailMode,
-    };
+    if (studioActive && seq === promptFormatEpoch && target === presetTarget.value && activePrompt.value === loaded.prompt) {
+      displayPrompt(result.prompt, loaded.source);
+    }
   } catch (err) {
     handleAuthExpired(err);
   }
 }
 
+watch([presetTarget, isUnlocked], () => { void loadGenerationOptions(); });
 watch(
-  () => [provider.value, mediaType.value, klingImage.value.model_name, klingVideo.value.model, klingTailMode.value],
-  () => {
-    void syncKlingPresetPromptOnModelChange();
-  },
+  () => [klingImage.value.model_name, klingVideo.value.model, klingTailMode.value,
+    klingImage.value.auto_format_prompt, klingVideo.value.auto_format_prompt],
+  () => { void syncKlingPrompt(); },
 );
-
-watch([scene, provider, mediaType, isUnlocked], fillDesktopDefault);
 
 watch(
   () => [scene.value, comfyImage.value.base_url, comfyVideo.value.base_url] as const,
@@ -1252,11 +1172,11 @@ onBeforeUnmount(() => {
       <div class="debug-workspace">
         <!-- 左栏：配置与提交表单 -->
         <form class="debug-panel form-panel" @submit.prevent="handleSubmit">
-          <!-- 1. 场景预设快速填充 -->
+          <!-- 1. 物种和生成用途 -->
           <section class="card-section">
             <div class="section-head">
-              <h2>{{ isDesktop ? "桌宠预设" : "壁纸预设" }}</h2>
-              <span v-if="productionProvider && productionProvider !== provider" class="badge-hint">
+              <h2>生成用途</h2>
+              <span v-if="!isDesktop && productionProvider && productionProvider !== provider" class="badge-hint">
                 正式生成当前使用{{ productionProvider === "mock" ? "模拟模式" : productionProvider === "kling" ? "可灵" : " ComfyUI" }}
               </span>
             </div>
@@ -1266,16 +1186,14 @@ onBeforeUnmount(() => {
                 <button
                   type="button"
                   :aria-pressed="presetSpecies === 'cat'"
-                  :disabled="isDesktop && applyingPreset"
-                  @click="selectPresetSpecies('cat')"
+                  @click="presetSpecies = 'cat'"
                 >
                   猫咪
                 </button>
                 <button
                   type="button"
                   :aria-pressed="presetSpecies === 'dog'"
-                  :disabled="isDesktop && applyingPreset"
-                  @click="selectPresetSpecies('dog')"
+                  @click="presetSpecies = 'dog'"
                 >
                   狗狗
                 </button>
@@ -1283,8 +1201,7 @@ onBeforeUnmount(() => {
                   v-if="isDesktop"
                   type="button"
                   :aria-pressed="presetSpecies === 'bird'"
-                  :disabled="applyingPreset"
-                  @click="selectPresetSpecies('bird')"
+                  @click="presetSpecies = 'bird'"
                 >
                   鸟
                 </button>
@@ -1297,8 +1214,7 @@ onBeforeUnmount(() => {
                   type="button"
                   :aria-pressed="desktopImagePreset === slot.id"
                   :data-testid="`preset-${slot.id}`"
-                  :disabled="applyingPreset"
-                  @click="selectDesktopImagePreset(slot.id)"
+                  @click="desktopImagePresets[provider] = slot.id"
                 >
                   {{ slot.label }}
                 </button>
@@ -1310,8 +1226,7 @@ onBeforeUnmount(() => {
                   type="button"
                   :aria-pressed="desktopVideoPreset === slot.id"
                   :data-testid="`preset-${slot.id}`"
-                  :disabled="applyingPreset"
-                  @click="selectDesktopVideoPreset(slot.id)"
+                  @click="desktopVideoPresets[provider] = slot.id"
                 >
                   {{ slot.label }}
                 </button>
@@ -1336,7 +1251,6 @@ onBeforeUnmount(() => {
                   </button>
                 </div>
               </template>
-
               <template v-else>
                 <div class="mini-segment" role="group" aria-label="视频动作槽位">
                   <button
@@ -1352,40 +1266,7 @@ onBeforeUnmount(() => {
                 </div>
               </template>
 
-              <button
-                class="btn btn-soft btn-sm"
-                type="button"
-                :disabled="applyingPreset || savingPreset"
-                data-testid="apply-preset-btn"
-                @click="applyPreset()"
-              >
-                {{ applyingPreset ? "加载中…" : savedPreset ? "载入已保存设置" : "套用预设" }}
-              </button>
             </div>
-
-            <div v-if="!isDesktop && mediaType === 'image' && imagePresetKind === 'idle' && meta" class="preset-subrow">
-              <label class="inline-field">
-                <span>背景色</span>
-                <select v-model="presetBackground" class="input-field compact-input">
-                  <option v-for="bg in meta.backgrounds" :key="bg.id" :value="bg.id">
-                    {{ bg.label }} ({{ bg.color }})
-                  </option>
-                </select>
-              </label>
-              <label class="inline-field">
-                <span>配饰参考</span>
-                <select v-model="presetAccessory" class="input-field compact-input">
-                  <option v-for="acc in meta.accessories" :key="acc.id" :value="acc.id">
-                    {{ acc.label }}
-                  </option>
-                </select>
-              </label>
-            </div>
-
-            <label v-if="!isDesktop && mediaType === 'video'" class="check-row">
-              <input v-model="includeDecorationConstraint" type="checkbox" />
-              <span>套用时附加装扮外观与前景遮挡一致性约束（styled_video_prompt）</span>
-            </label>
           </section>
 
           <!-- 2. 参考图输入 -->
@@ -1554,7 +1435,8 @@ onBeforeUnmount(() => {
               v-model="activePrompt"
               class="input-field prompt-textarea"
               rows="6"
-              placeholder="输入完整生成提示词，或点击上方「套用预设」加载模板后再微调…"
+              :placeholder="loadingOptions ? '读取中…' : '输入生成提示词'"
+              :disabled="loadingOptions"
               required
               data-testid="debug-prompt-textarea"
             />
@@ -1598,6 +1480,16 @@ onBeforeUnmount(() => {
                 </span>
               </label>
             </div>
+            <GenerationOptionSave
+              :key="optionsKey"
+              label="提示词"
+              :names="Object.keys(generationOptions?.named.prompt ?? {})"
+              :allow-active="allowActiveOptions"
+              :busy="optionsBusy"
+              :save="(name) => handleSaveOption('prompt', name)"
+              @choose="selectSavedOption('prompt', $event)"
+            />
+            <p v-if="saveErrors.prompt" class="error-text" role="alert">{{ saveErrors.prompt }}</p>
           </section>
 
           <!-- 4. 模型与核心参数 -->
@@ -1812,7 +1704,7 @@ onBeforeUnmount(() => {
                 </label>
                 <label class="field-item">
                   <span>Seed <button class="link-btn" type="button" @click="randomizeSeed">随机</button></span>
-                  <input v-model.number="comfyVideo.seed" class="input-field compact-input" type="number" min="0" step="1" />
+                  <input v-model.number="comfyVideo.seed" class="input-field compact-input" type="number" min="0" step="1" placeholder="自动" />
                 </label>
                 <label class="field-item">
                   <span>Sampler</span>
@@ -1996,23 +1888,24 @@ onBeforeUnmount(() => {
                 </template>
               </div>
             </div>
+            <GenerationOptionSave
+              :key="optionsKey"
+              label="参数"
+              :names="Object.keys(generationOptions?.named.params ?? {})"
+              :allow-active="allowActiveOptions"
+              :busy="optionsBusy"
+              :save="(name) => handleSaveOption('params', name)"
+              @choose="selectSavedOption('params', $event)"
+            />
+            <p v-if="saveErrors.params" class="error-text" role="alert">{{ saveErrors.params }}</p>
           </section>
 
           <footer class="submit-bar" data-testid="debug-submit-bar">
             <p v-if="submitError" class="error-text" role="alert" data-testid="debug-submit-error">{{ submitError }}</p>
             <button
-              class="btn btn-soft"
-              type="button"
-              :disabled="savingPreset || applyingPreset || submitting"
-              data-testid="save-generation-preset-btn"
-              @click="handleSavePreset"
-            >
-              {{ savingPreset ? "保存中…" : "保存为正式生成设置" }}
-            </button>
-            <button
               class="btn btn-primary submit-btn"
               type="submit"
-              :disabled="submitting || applyingPreset || savingPreset"
+              :disabled="optionsBusy"
               data-testid="debug-submit-btn"
             >
               {{
@@ -2098,7 +1991,6 @@ onBeforeUnmount(() => {
                         class="chip-btn"
                         type="button"
                         data-testid="use-as-video-first"
-                        :disabled="applyingPreset"
                         @click="useOutputAsImage(selectedRun, out, 'video', 'primary')"
                       >
                         {{ isDesktop
@@ -2116,7 +2008,6 @@ onBeforeUnmount(() => {
                       <button
                         class="chip-btn"
                         type="button"
-                        :disabled="applyingPreset"
                         @click="useOutputAsImage(selectedRun, out, 'image', 'primary')"
                       >
                         {{ isDesktop && selectedRun.preset !== "desktop-drag-pose"
@@ -2426,7 +2317,6 @@ onBeforeUnmount(() => {
 }
 
 .preset-row,
-.preset-subrow,
 .endpoint-bar,
 .size-shortcuts,
 .head-actions,
@@ -2441,14 +2331,6 @@ onBeforeUnmount(() => {
 .endpoint-bar input {
   flex: 1;
   min-width: 210px;
-}
-
-.inline-field {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 12.5px;
-  color: var(--text-secondary);
 }
 
 .compact-input {

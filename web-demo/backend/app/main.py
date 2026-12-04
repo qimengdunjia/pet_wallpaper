@@ -32,17 +32,19 @@ from .debug_runner import (
     DebugScene,
     KlingImageParams,
     KlingVideoParams,
-    PresetPromptRequest,
-    SaveGenerationPresetRequest,
+    FormatGenerationPromptRequest,
+    GenerationOptionsTarget,
+    SaveGenerationOptionRequest,
     build_debug_meta,
-    build_preset_prompt,
+    build_generation_options,
     save_uploaded_debug_image,
     validate_debug_prompt,
     validate_http_endpoint,
+    validate_wallpaper_prompt,
 )
 from .decoration import (
-    BACKGROUNDS, THUMBNAILS, Accessory, Background, Decoration,
-    compose_decoration, render_saved_idle_prompt, styled_video_prompt,
+    BACKGROUNDS, BACKGROUND_NAMES, THUMBNAILS, Accessory, Background, Decoration,
+    compose_decoration, styled_video_prompt,
 )
 from .desktop_pet import (
     DESKTOP_IMAGES, DESKTOP_PRESETS, DESKTOP_STEPS, DESKTOP_VIDEOS,
@@ -449,46 +451,61 @@ def create_app(
         return {
             **build_debug_meta(config, default_generation),
             "production_providers": {"wallpaper": config.provider, "desktop": desktop_generator.provider},
-            "saved_presets": db.list_generation_presets(),
         }
 
-    @app.post("/api/debug/preset-prompt")
-    def generate_debug_preset_prompt(
-        body: PresetPromptRequest, authorization: str = Header(default=""),
-    ):
-        """按请求中的壁纸或桌宠预设生成提示词与推荐参数。"""
+    @app.post("/api/debug/generation-options")
+    def get_debug_generation_options(body: GenerationOptionsTarget, authorization: str = Header(default="")):
+        """返回当前选择的壁纸默认值或桌宠调试配置，以及独立保存的命名项。"""
         require_settings_token(authorization)
-        saved = db.get_generation_presets(body.provider, body.species).get(body.preset) if body.use_saved else None
-        if not saved:
-            return build_preset_prompt(body, default_generation)
-        background = saved.get("background")
-        prompt = saved["prompt"]
-        if background:
-            body = body.model_copy(update={"background": background, "accessory": "none"})
-            prompt = render_saved_idle_prompt(prompt, background)
-        result = build_preset_prompt(body, default_generation)
-        result.update(
-            prompt=prompt,
-            source_prompt=prompt,
-            recommended_params={key: val for key, val in saved.items() if key not in {"prompt", "background"}},
-            saved=True,
-        )
-        if background:
-            result["background"] = background
-        return result
+        saved = db.get_generation_presets(body.provider, body.species).get(body.preset, {})
+        return {
+            **build_generation_options(body, config, default_generation, saved),
+            "named": db.get_named_generation_options(body.provider, body.species, body.preset),
+        }
 
-    @app.put("/api/debug/generation-preset")
-    def save_debug_generation_preset(body: SaveGenerationPresetRequest, authorization: str = Header(default="")):
-        """校验并保存调试台参数，新建正式任务时按供应商、物种和用途读取。"""
+    @app.post("/api/debug/prompt-format")
+    def format_debug_generation_prompt(body: FormatGenerationPromptRequest, authorization: str = Header(default="")):
+        """根据试用的可灵模型调整提示词引用格式，返回转换后的文本。"""
         require_settings_token(authorization)
+        return {"prompt": body.formatted()}
+
+    @app.put("/api/debug/generation-options")
+    def save_debug_generation_option(body: SaveGenerationOptionRequest, authorization: str = Header(default="")):
+        """分别持久化提示词和参数，命名项仅供调试台选用。"""
+        require_settings_token(authorization)
+
+        def update_active(saved: dict) -> dict:
+            current = build_generation_options(body, config, default_generation, saved)
+            if body.prompt is not None:
+                options = {**saved, "prompt": body.prompt}
+                if body.preset == "idle":
+                    background = saved.get("background", "blue")
+                    color = f"{BACKGROUNDS[background]}（{BACKGROUND_NAMES[background]}）"
+                    options.update(background=background, prompt=body.prompt.replace(color, "{{BACKGROUND}}"))
+                # 校验模板时保留背景占位符，按用户的颜色与配饰逐一渲染。
+                validate_wallpaper_prompt(body, {**current["params"], "prompt": options["prompt"]})
+            else:
+                params = body.parameters({**current["params"], **body.params, "prompt": current["source_prompt"]},
+                                         active=True)
+                options = {**{key: saved[key] for key in ("prompt", "background") if key in saved}, **params}
+                updated = build_generation_options(body, config, default_generation, options)
+                validate_wallpaper_prompt(body, {**updated["params"], "prompt": options.get("prompt", updated["source_prompt"])})
+            return options
+
         try:
-            params = body.production_params()
+            if body.name is None:
+                if body.provider != config.provider:
+                    raise ValueError("只有网页壁纸当前使用的供应商可以保存生效设置")
+                db.update_generation_options(body.provider, body.species, body.preset, update_active)
+            else:
+                kind = "prompt" if body.prompt is not None else "params"
+                value = body.prompt if kind == "prompt" else body.parameters({**body.params, "prompt": "调试参数"}, active=False)
+                db.save_named_generation_option(body.provider, body.species, body.preset, kind, body.name, value)
         except ValidationError as exc:
             raise HTTPException(422, exc.errors()[0]["msg"]) from exc
         except (ValueError, ProviderError) as exc:
             raise HTTPException(422, str(exc)) from exc
-        db.save_generation_preset(body.provider, body.species, body.preset, params)
-        return {"saved": True}
+        return get_debug_generation_options(body, authorization)
 
     @app.get("/api/debug/comfyui/info")
     async def get_debug_comfyui_info(base_url: str = "", authorization: str = Header(default="")):
@@ -544,10 +561,10 @@ def create_app(
             raise HTTPException(422, f"调试参数 JSON 格式无效：{exc}") from exc
 
         try:
-            if scene == "desktop" and preset:
-                if not preset.startswith("desktop-"):
-                    raise ValueError("请选择桌宠预设")
-                PresetPromptRequest(provider=provider, media_type=media_type, preset=preset)
+            if preset:
+                if preset.startswith("desktop-") != (scene == "desktop"):
+                    raise ValueError("生成用途与当前场景不匹配")
+                GenerationOptionsTarget(provider=provider, media_type=media_type, preset=preset)
             if provider == "comfyui" and media_type == "image":
                 validated_params = ComfyUIImageParams.model_validate(raw_params)
                 endpoint = validate_http_endpoint(validated_params.base_url or config.comfyui_base_url)
@@ -936,7 +953,7 @@ def create_app(
             }
             if mode == "comfyui":
                 generation_config["comfyui_base_url"] = config.comfyui_base_url
-                if not require_decoration and "idle" not in presets:
+                if not require_decoration and "prompt" not in presets.get("idle", {}):
                     try:
                         validate_image_reference_prompt(generation_config["prompts"]["image"], has_secondary=False)
                     except ProviderError as exc:
@@ -951,7 +968,7 @@ def create_app(
                 # 在任何可灵步骤提交前校验正式链路可能使用的自定义提示词。
                 try:
                     prompts = generation_config["prompts"]
-                    if not require_decoration and "idle" not in presets:
+                    if not require_decoration and "prompt" not in presets.get("idle", {}):
                         format_kling_image_prompt(prompts["image"], model_name=config.kling_image_model)
                     for slot in ("idle", "left", "center", "right"):
                         if ("idle-video" if slot == "idle" else slot) in presets:

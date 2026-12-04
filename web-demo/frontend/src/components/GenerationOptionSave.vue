@@ -1,0 +1,110 @@
+<!-- 文件用途：为生成调试台的提示词或参数提供独立的保存和命名项选择入口。 -->
+<script setup lang="ts">
+import { nextTick, ref } from "vue";
+
+const props = defineProps<{
+  label: string;
+  names: string[];
+  allowActive: boolean;
+  busy: boolean;
+  save: (name?: string) => Promise<boolean>;
+}>();
+const emit = defineEmits<{
+  choose: [name: string];
+}>();
+
+const selectedName = ref("");
+const name = ref("");
+const naming = ref(false);
+const input = ref<HTMLInputElement>();
+
+/** 打开当前区域的名称输入框，并默认填入已选名称。 */
+async function openName() {
+  name.value = selectedName.value;
+  naming.value = true;
+  await nextTick();
+  input.value?.focus();
+}
+
+/** 保存当前区域的内容到输入的名称，成功后选中该名称。 */
+async function saveNamed() {
+  if (props.busy || !name.value.trim()) return;
+  const title = name.value.trim();
+  if (await props.save(title)) {
+    selectedName.value = title;
+    naming.value = false;
+  }
+}
+
+/** 将当前区域的内容设为壁纸默认值，成功后选中生效项。 */
+async function saveActive() {
+  if (await props.save()) selectedName.value = "";
+}
+</script>
+
+<template>
+  <div class="option-actions">
+    <select
+      v-if="names.length"
+      v-model="selectedName"
+      :aria-label="`已保存的${label}`"
+      :disabled="busy"
+      @change="emit('choose', selectedName)"
+    >
+      <option value="">{{ allowActive ? `生效${label}` : `默认${label}` }}</option>
+      <option v-for="item in names" :key="item" :value="item">{{ item }}</option>
+    </select>
+    <button v-if="allowActive" type="button" :disabled="busy" @click="saveActive">
+      保存为生效{{ label }}
+    </button>
+    <button v-if="!naming" type="button" :disabled="busy" @click="openName">
+      另存{{ label }}
+    </button>
+    <template v-else>
+      <input
+        ref="input"
+        v-model="name"
+        :aria-label="`${label}名称`"
+        maxlength="80"
+        :disabled="busy"
+        @keydown.enter.prevent="saveNamed"
+        @keydown.esc.stop="naming = false"
+      />
+      <button type="button" :disabled="busy || !name.trim()" @click="saveNamed">保存</button>
+      <button type="button" :disabled="busy" @click="naming = false">取消</button>
+    </template>
+  </div>
+</template>
+
+<style scoped>
+.option-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 12px;
+}
+.option-actions button,
+.option-actions select,
+.option-actions input {
+  max-width: 100%;
+  min-height: 34px;
+  padding: 6px 10px;
+  border: 1px solid var(--line, #dce6f4);
+  border-radius: 10px;
+  background: var(--surface-input, #f6f9ff);
+  color: var(--text-primary, #1d304b);
+  font: inherit;
+  font-size: 13px;
+}
+.option-actions button {
+  cursor: pointer;
+}
+.option-actions button:hover:not(:disabled) {
+  background: #eaf2ff;
+}
+.option-actions :disabled {
+  cursor: default;
+  opacity: 0.55;
+}
+</style>

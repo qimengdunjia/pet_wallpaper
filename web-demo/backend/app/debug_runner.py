@@ -12,12 +12,12 @@ import time
 import uuid
 from io import BytesIO
 from pathlib import Path
-from typing import Any, Literal, get_args
+from typing import Annotated, Any, Literal, get_args
 from urllib.parse import quote, urlparse
 
 import httpx
 from PIL import Image, UnidentifiedImageError
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, StringConstraints, model_validator
 
 from .comfyui import _compress_reference, _flatten_rgba_to_white, _queue_prompt_ids
 from .comfyui_workflows import (
@@ -432,23 +432,16 @@ def validate_debug_prompt(
         validate_image_reference_prompt(params.prompt, has_secondary=has_secondary)
 
 
-class PresetPromptRequest(BaseModel):
-    """请求指定物种与用途的调试提示词及推荐参数。"""
+class GenerationOptionsTarget(BaseModel):
+    """按供应商、媒体类型、用途与物种定位一份生成设置。"""
 
     provider: DebugProvider
     media_type: DebugMediaType
     preset: DebugPreset
     species: Literal["cat", "dog", "bird"] = "cat"
-    background: Literal["cream", "pink", "blue", "lavender"] = "blue"
-    accessory: Literal["none", "bow-tie", "bandana", "glasses", "santa-hat"] = "none"
-    include_decoration_constraint: bool = True
-    model_name: str | None = None
-    last_frame_mode: Literal["same", "custom", "none"] = "same"
-    source_prompt: str | None = Field(default=None, min_length=1, max_length=26_000)
-    use_saved: bool = True  # 模型切换仅重组调试提示词时使用原模板。
 
     @model_validator(mode="after")
-    def check_desktop_preset(self) -> "PresetPromptRequest":
+    def check_desktop_preset(self) -> "GenerationOptionsTarget":
         """校验桌宠预设的媒体类型及壁纸物种，返回当前请求。"""
         image_presets = {"portrait", "idle", *DESKTOP_IMAGE_PRESETS}
         if self.media_type != ("image" if self.preset in image_presets else "video"):
@@ -458,73 +451,119 @@ class PresetPromptRequest(BaseModel):
         return self
 
 
-class SaveGenerationPresetRequest(PresetPromptRequest):
-    """保存指定供应商、物种和用途的正式生成参数。"""
+class PresetPromptRequest(GenerationOptionsTarget):
+    """为壁纸与桌宠构造指定供应商的内置源模板。"""
 
-    params: dict[str, Any]  # 与调试提交共用参数模型和校验规则。
+    background: Literal["cream", "pink", "blue", "lavender"] = "blue"
+    accessory: Literal["none", "bow-tie", "bandana", "glasses", "santa-hat"] = "none"
+    include_decoration_constraint: bool = True
+    model_name: str | None = None
+    last_frame_mode: Literal["same", "custom", "none"] = "same"
 
-    def production_params(self) -> dict:
-        """校验正式流程可用的生成参数，返回可持久化且不含调试素材的字典。"""
-        is_image = self.media_type == "image"
-        if self.provider == "comfyui":
-            model = ComfyUIImageParams if is_image else ComfyUIVideoParams
-            params = model.model_validate(self.params)
-            if params.custom_workflow:
-                raise ValueError("保存正式参数前请清空自定义 Workflow JSON")
-            if isinstance(params, ComfyUIVideoParams):
-                if not params.use_same_last_frame:
-                    raise ValueError("正式生成需首尾帧使用同一张图")
-                if params.model_frames is not None and align_h3_video_frames(params.model_frames) != params.model_frames:
-                    raise ValueError("模型帧数必须符合 17k+5，可留空自动对齐")
-            stored = params.model_dump(exclude={"base_url", "custom_workflow"})
-        elif is_image:
-            params = KlingImageParams.model_validate(self.params)
-            if params.model_name not in get_args(KlingImageModel):
-                raise ValueError("请选择正式生成支持的可灵生图模型")
-            if params.extra_payload:
-                raise ValueError("保存正式参数前请清空附加请求参数 JSON")
-            if params.n != 1 or params.result_type != "single":
-                raise ValueError("正式生成图片需使用单图模式，生成数量为 1")
-            stored = params.model_dump(exclude={"extra_payload"})
-        else:
-            params = KlingVideoParams.model_validate(self.params)
-            if params.model not in get_args(KlingVideoModel) or params.resolution not in get_args(KlingVideoResolution):
-                raise ValueError("请选择正式生成支持的可灵视频模型和分辨率")
-            if params.last_frame_mode != "same":
-                raise ValueError("正式生成需首尾帧使用同一张图")
-            if params.extra_settings:
-                raise ValueError("保存正式参数前请清空附加视频设置 JSON")
-            stored = params.model_dump(exclude={"extra_settings"})
 
-        prompt = params.prompt.strip()
-        if not prompt:
-            raise ValueError("提示词不能为空")
-        if is_image:
-            if self.preset == "idle":
-                try:
-                    validate_image_reference_prompt(prompt, has_secondary=False)
-                except ProviderError as exc:
-                    raise ValueError("请用无配饰预设保存待机图提示词。正式生成会按用户的装扮选择添加配饰。") from exc
-            validate_debug_prompt(params, has_secondary=False, run_id="preset")
-        stored["prompt"] = prompt
-        if self.preset == "idle":
-            color = f"{BACKGROUNDS[self.background]}（{BACKGROUND_NAMES[self.background]}）"
-            stored["prompt"] = prompt.replace(color, "{{BACKGROUND}}")
-            stored["background"] = self.background
-            if isinstance(params, KlingImageParams):
-                refs = KLING_IMAGE_4_REFS if params.model_name == "kling-4.0" else KLING_IMAGE_REFS
-                for accessory in ACCESSORY_NAMES:
-                    styled = render_saved_idle_prompt(
-                        prompt, self.background, accessory, image_refs=refs, apply_decoration=True,
-                    )
-                    validate_debug_prompt(params.model_copy(update={"prompt": styled}),
-                                          has_secondary=accessory != "none", run_id="preset")
-        elif isinstance(params, KlingVideoParams):
-            validate_debug_prompt(params, has_secondary=False, run_id="preset")
-            if not self.preset.startswith("desktop-"):
-                styled = params.model_copy(update={"prompt": styled_video_prompt(prompt)})
-                validate_debug_prompt(styled, has_secondary=False, run_id="preset")
+class FormatGenerationPromptRequest(BaseModel):
+    """按传入模型与尾帧模式重新显示调试提示词。"""
+
+    prompt: str = Field(min_length=1, max_length=50_000)
+    media_type: DebugMediaType
+    model_name: str
+    last_frame_mode: Literal["same", "custom", "none"] = "same"
+
+    def formatted(self) -> str:
+        """返回适合当前可灵模型的引用格式。"""
+        if self.media_type == "image":
+            return normalize_kling_image_refs(self.prompt, model_name=self.model_name)
+        return normalize_kling_video_prompt(self.prompt, model=self.model_name, last_frame_mode=self.last_frame_mode)
+
+
+class SaveGenerationOptionRequest(GenerationOptionsTarget):
+    """保存一项提示词或参数，name 为空时写入壁纸生成的默认值。"""
+
+    name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80)] | None = None
+    prompt: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=50_000)] | None = None
+    params: dict[str, Any] | None = None
+
+    @model_validator(mode="after")
+    def check_option(self) -> "SaveGenerationOptionRequest":
+        """要求提交一项内容，并限制默认设置的适用范围。"""
+        if (self.prompt is None) == (self.params is None):
+            raise ValueError("请单独保存提示词或参数")
+        if self.name is None and self.preset.startswith("desktop-"):
+            raise ValueError("生效设置仅用于上传照片生成壁纸")
+        return self
+
+    def parameters(self, values: dict, *, active: bool) -> dict:
+        """校验 values 中的模型字段，并返回与提示词独立的参数。"""
+        model = generation_parameter_model(self)
+        values = dict(values)
+        automatic_seed = model is ComfyUIVideoParams and values.get("seed") is None
+        if automatic_seed:
+            values.pop("seed", None)
+        params = model.model_validate(values)
+        fields = {"prompt"}
+        if active:
+            self._validate_wallpaper_parameters(params)
+            fields.update({"base_url", "custom_workflow", "extra_payload", "extra_settings"})
+        stored = params.model_dump(exclude=fields)
+        if automatic_seed:
+            if active:
+                stored.pop("seed", None)
+            else:
+                stored["seed"] = None
         return stored
+
+    def _validate_wallpaper_parameters(self, params: BaseModel) -> None:
+        """检查图片数量、参考帧和原始请求覆盖与壁纸生成流程兼容。"""
+        if isinstance(params, (ComfyUIImageParams, ComfyUIVideoParams)) and params.custom_workflow:
+            raise ValueError("保存生效参数前请清空自定义 Workflow JSON")
+        if isinstance(params, ComfyUIVideoParams):
+            if not params.use_same_last_frame:
+                raise ValueError("壁纸视频需首尾帧使用同一张图")
+            if params.model_frames is not None and align_h3_video_frames(params.model_frames) != params.model_frames:
+                raise ValueError("模型帧数必须符合 17k+5，可留空自动对齐")
+        if isinstance(params, KlingImageParams):
+            if params.model_name not in get_args(KlingImageModel):
+                raise ValueError("请选择壁纸生成支持的可灵生图模型")
+            if params.extra_payload:
+                raise ValueError("保存生效参数前请清空附加请求参数 JSON")
+            if params.n != 1 or params.result_type != "single":
+                raise ValueError("壁纸图片需使用单图模式，生成数量为 1")
+        if isinstance(params, KlingVideoParams):
+            if params.model not in get_args(KlingVideoModel) or params.resolution not in get_args(KlingVideoResolution):
+                raise ValueError("请选择壁纸生成支持的可灵视频模型和分辨率")
+            if params.last_frame_mode != "same":
+                raise ValueError("壁纸视频需首尾帧使用同一张图")
+            if params.extra_settings:
+                raise ValueError("保存生效参数前请清空附加视频设置 JSON")
+
+
+def generation_parameter_model(target: GenerationOptionsTarget):
+    """为 target 返回供应商和媒体类型对应的参数模型。"""
+    if target.provider == "comfyui":
+        return ComfyUIImageParams if target.media_type == "image" else ComfyUIVideoParams
+    return KlingImageParams if target.media_type == "image" else KlingVideoParams
+
+
+def validate_wallpaper_prompt(target: GenerationOptionsTarget, values: dict) -> None:
+    """按选定参数校验壁纸提示词，覆盖用户选择背景和配饰时的可灵输入。"""
+    values = dict(values)
+    if values.get("seed") is None:
+        values.pop("seed", None)
+    params = generation_parameter_model(target).model_validate(values)
+    prompt = params.prompt
+    if isinstance(params, (ComfyUIImageParams, KlingImageParams)):
+        validate_debug_prompt(params, has_secondary=False, run_id="wallpaper")
+        if isinstance(params, KlingImageParams) and target.preset == "idle":
+            refs = KLING_IMAGE_4_REFS if params.model_name == "kling-4.0" else KLING_IMAGE_REFS
+            for color in BACKGROUNDS:
+                for accessory in ACCESSORY_NAMES:
+                    styled = render_saved_idle_prompt(prompt, color, accessory, image_refs=refs, apply_decoration=True)
+                    validate_debug_prompt(params.model_copy(update={"prompt": styled}),
+                                          has_secondary=accessory != "none", run_id="wallpaper")
+    elif isinstance(params, KlingVideoParams):
+        validate_debug_prompt(params, has_secondary=False, run_id="wallpaper")
+        validate_debug_prompt(params.model_copy(update={"prompt": styled_video_prompt(prompt)}),
+                              has_secondary=False, run_id="wallpaper")
 
 
 def _build_desktop_image_prompt(species: str, drag_pose: bool, reference: str) -> str:
@@ -626,7 +665,7 @@ def _build_desktop_preset(req: PresetPromptRequest) -> dict[str, Any]:
     anchor = "拖动姿势图" if dragging else "待机图"
     appearance = "羽色质感" if req.species == "bird" else "配色、毛发质感"
     framing, motion = moves[req.species]
-    source_prompt = req.source_prompt or (
+    source_prompt = (
         f"首帧 <Picture 1> 与尾帧 <Picture 2> 使用同一张{anchor}。严格沿用{name}的外观、比例、{appearance}与拍摄视角。"
         f"{background}固定相机，{framing}\n"
         f"{motion}\n无背景音乐、无对话、无字幕。"
@@ -702,7 +741,7 @@ def build_preset_prompt(
     slot_names = {"idle-video": "待机动画", "left": "左侧交互", "center": "中央交互", "right": "右侧交互"}
     prompt_key = slot_map.get(req.preset, "idle")
     base = species_prompts[prompt_key]
-    source_prompt = req.source_prompt or (styled_video_prompt(base) if req.include_decoration_constraint else base)
+    source_prompt = styled_video_prompt(base) if req.include_decoration_constraint else base
     prompt = source_prompt
     if req.provider == "kling":
         prompt = normalize_kling_video_prompt(
@@ -722,6 +761,45 @@ def build_preset_prompt(
         "secondary_source": None,
         "preset_label": f"{slot_names.get(req.preset, req.preset)} · {'猫咪' if req.species == 'cat' else '狗狗'}",
     }
+
+
+def build_generation_options(
+    target: GenerationOptionsTarget, settings: Settings, defaults: dict, saved: dict,
+) -> dict[str, Any]:
+    """合并指定用途的内置设置与已保存字段，返回编辑用提示词、原文及参数。"""
+    is_image = target.media_type == "image"
+    background = saved.get("background", "blue")
+    initial = {}
+    if target.provider == "comfyui":
+        initial["base_url"] = settings.comfyui_base_url
+    elif is_image:
+        initial["model_name"] = settings.kling_image_model
+    else:
+        initial.update(model=settings.kling_video_model, resolution=settings.kling_video_resolution,
+                       duration=settings.kling_video_duration)
+
+    model_name = saved.get("model_name", initial.get("model_name")) if is_image else saved.get("model", initial.get("model"))
+    template = build_preset_prompt(PresetPromptRequest(
+        **target.model_dump(include={"provider", "species", "media_type", "preset"}),
+        model_name=model_name, background=background,
+    ), defaults)
+    source = saved.get("prompt", template.get("source_prompt", template["prompt"]))
+    if target.preset == "idle":
+        source = render_saved_idle_prompt(source, background)
+
+    overrides = {key: value for key, value in saved.items() if key not in {"prompt", "background"}}
+    options = generation_parameter_model(target).model_validate({
+        **initial, **template["recommended_params"], **overrides, "prompt": source,
+    }).model_dump(exclude={"prompt"})
+    if target.provider == "comfyui" and not is_image and not target.preset.startswith("desktop-") and "seed" not in saved:
+        options["seed"] = None  # 壁纸视频未指定 Seed 时随任务生成。
+
+    prompt = source
+    if target.provider == "kling" and options["auto_format_prompt"]:
+        prompt = FormatGenerationPromptRequest(
+            prompt=source, media_type=target.media_type, model_name=model_name,
+        ).formatted()
+    return {"prompt": prompt, "source_prompt": source, "params": options, "label": template["preset_label"]}
 
 
 def build_debug_meta(settings: Settings, current_generation_settings: dict) -> dict[str, Any]:

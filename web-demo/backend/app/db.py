@@ -6,6 +6,7 @@ import json
 import sqlite3
 import threading
 import uuid
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -112,6 +113,16 @@ CREATE TABLE IF NOT EXISTS generation_presets (
     preset TEXT NOT NULL,
     params_json TEXT NOT NULL,
     PRIMARY KEY (provider, species, preset)
+);
+
+CREATE TABLE IF NOT EXISTS named_generation_options (
+    provider TEXT NOT NULL,
+    species TEXT NOT NULL,
+    preset TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    name TEXT NOT NULL,
+    value_json TEXT NOT NULL,
+    PRIMARY KEY (provider, species, preset, kind, name)
 );
 
 CREATE TABLE IF NOT EXISTS desktop_jobs (
@@ -244,11 +255,6 @@ class DemoDatabase:
             if "generation_presets_json" not in desktop_columns:
                 self._conn.execute("ALTER TABLE desktop_jobs ADD COLUMN generation_presets_json TEXT NOT NULL DEFAULT '{}'")
 
-    def list_generation_presets(self) -> list[tuple[str, str, str]]:
-        """返回已保存的供应商、物种和预设用途，供调试台标记。"""
-        with self._lock:
-            return [tuple(row) for row in self._conn.execute("SELECT provider, species, preset FROM generation_presets")]
-
     def get_generation_presets(self, provider: str, species: str) -> dict:
         """一次读取指定供应商和物种的所有已保存参数，返回按用途索引的快照。"""
         with self._lock:
@@ -258,13 +264,44 @@ class DemoDatabase:
             ).fetchall()
         return {row["preset"]: json.loads(row["params_json"]) for row in rows}
 
-    def save_generation_preset(self, provider: str, species: str, preset: str, params: dict) -> None:
-        """为指定供应商、物种和用途原子保存已校验的参数，无返回值。"""
+    def update_generation_options(
+        self, provider: str, species: str, preset: str, update: Callable[[dict], dict],
+    ) -> None:
+        """读取指定供应商、物种和用途的当前设置并应用 update，校验失败时回滚。"""
         with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            row = self._conn.execute(
+                "SELECT params_json FROM generation_presets WHERE provider = ? AND species = ? AND preset = ?",
+                (provider, species, preset),
+            ).fetchone()
+            params = update(json.loads(row["params_json"]) if row else {})
             self._conn.execute(
                 "INSERT INTO generation_presets VALUES (?, ?, ?, ?) "
                 "ON CONFLICT(provider, species, preset) DO UPDATE SET params_json = excluded.params_json",
                 (provider, species, preset, json.dumps(params, ensure_ascii=False)),
+            )
+
+    def get_named_generation_options(self, provider: str, species: str, preset: str) -> dict:
+        """返回指定供应商、物种和用途下分别命名的提示词和参数。"""
+        entries: dict[str, dict] = {"prompt": {}, "params": {}}
+        with self._lock:
+            for row in self._conn.execute(
+                "SELECT kind, name, value_json FROM named_generation_options "
+                "WHERE provider = ? AND species = ? AND preset = ? ORDER BY name",
+                (provider, species, preset),
+            ):
+                entries[row["kind"]][row["name"]] = json.loads(row["value_json"])
+        return entries
+
+    def save_named_generation_option(
+        self, provider: str, species: str, preset: str, kind: str, name: str, value: str | dict,
+    ) -> None:
+        """保存指定范围内的命名提示词或参数 value，同类同名时更新内容。"""
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT INTO named_generation_options VALUES (?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(provider, species, preset, kind, name) DO UPDATE SET value_json = excluded.value_json",
+                (provider, species, preset, kind, name, json.dumps(value, ensure_ascii=False)),
             )
 
     def close(self) -> None:

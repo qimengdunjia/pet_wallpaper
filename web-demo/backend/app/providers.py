@@ -767,11 +767,11 @@ class KlingGenerationProvider(BaseGenerationProvider):
                 prompt = image_settings.get("prompt", prompts["image"])
                 accessory_path = None
                 if portrait_only:
-                    if not image_settings:
+                    if "prompt" not in image_settings:
                         prompt = portrait_prompt(prompt, species, image_ref=image_refs[0])
                 else:
-                    if image_settings:
-                        choices = decoration or {"background": image_settings["background"], "accessory": "none"}
+                    if "prompt" in image_settings:
+                        choices = decoration or {"background": image_settings.get("background", "blue"), "accessory": "none"}
                         prompt = render_saved_idle_prompt(prompt, **choices, image_refs=image_refs, apply_decoration=bool(decoration))
                     elif decoration:
                         prompt = styled_idle_prompt(prompt, decoration, species, image_refs=image_refs)

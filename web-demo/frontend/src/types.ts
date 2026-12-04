@@ -184,7 +184,7 @@ export interface ComfyUIVideoParams {
   fps: number;
   duration_seconds: number;
   model_frames: number | null;
-  seed: number;
+  seed: number | null; // 留空时壁纸视频按任务生成 Seed。
   sampler_name: string;
   sigmas: string;
   upscale_method: string;
@@ -232,7 +232,6 @@ export interface DebugSampleSource {
 
 export interface DebugMeta {
   production_providers?: Record<DebugScene, DebugProvider | "mock">;
-  saved_presets?: Array<[DebugProvider, DesktopPetSpecies, DebugPreset]>; // 已写入数据库的正式生成设置。
   comfyui: {
     default_base_url: string;
     endpoints: string[];
@@ -345,12 +344,13 @@ export interface DebugRun {
   updated_at: string;
 }
 
-export interface PresetPromptResponse {
+export interface GenerationOptions {
   prompt: string;
-  source_prompt?: string; // 视频预设的原始提示词，用于按当前模型重新组装。
-  recommended_params: Record<string, unknown>;
-  secondary_source: string | null;
-  preset_label: string;
-  saved?: boolean;
-  background?: DecorationBackground; // 已保存待机图的预览背景。
+  source_prompt: string; // 供应商格式化前的原文。
+  params: Record<string, unknown>;
+  label: string;
+  named: {
+    prompt: Record<string, string>;
+    params: Record<string, Record<string, unknown>>;
+  };
 }

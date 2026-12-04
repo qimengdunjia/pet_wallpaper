@@ -264,12 +264,13 @@ class ComfyUIGenerationProvider(BaseGenerationProvider):
             if not record.get("provider_id"):
                 is_image = stage in {"idle", "portrait"}
                 kind = "image" if is_image else "video"
-                saved = presets.get(stage)
-                prompt = saved["prompt"] if saved else prompts[prompt_key]
-                if saved and stage == "idle":
-                    choices = decoration or {"background": saved["background"], "accessory": "none"}
+                saved = presets.get(stage, {})
+                has_saved_prompt = "prompt" in saved
+                prompt = saved.get("prompt", prompts[prompt_key])
+                if has_saved_prompt and stage == "idle":
+                    choices = decoration or {"background": saved.get("background", "blue"), "accessory": "none"}
                     prompt = render_saved_idle_prompt(prompt, **choices, apply_decoration=bool(decoration))
-                elif not saved and stage == "portrait":
+                elif not has_saved_prompt and stage == "portrait":
                     prompt = portrait_prompt(prompt, pet["species"])
                 elif decoration and stage != "portrait":
                     prompt = styled_idle_prompt(prompt, decoration, pet["species"]) if is_image else styled_video_prompt(prompt)
@@ -281,15 +282,19 @@ class ComfyUIGenerationProvider(BaseGenerationProvider):
                         filename = f"{decoration['accessory']}.webp"
                         accessory_reference = await self._upload(
                             endpoint, self.settings.assets_dir / "decoration" / filename, f"{job_id}-{filename}",
-                            flatten_rgba=saved["flatten_secondary_rgba"] if saved else True,
+                            flatten_rgba=saved.get("flatten_secondary_rgba", True),
                         )
                     if saved:
-                        params = ComfyUIImageParams.model_validate({**saved, "prompt": prompt})
+                        params = ComfyUIImageParams.model_validate({
+                            "width": size[0], "height": size[1], "seed": seed, **saved, "prompt": prompt,
+                        })
                         graph = params.build_workflow(reference, prefix, secondary_reference=accessory_reference)
                     else:
                         graph = image_workflow(reference, prompt, size, seed, prefix, accessory_reference=accessory_reference)
                 elif saved:
-                    params = ComfyUIVideoParams.model_validate({**saved, "prompt": prompt})
+                    params = ComfyUIVideoParams.model_validate({
+                        "output_width": size[0], "output_height": size[1], "seed": seed, **saved, "prompt": prompt,
+                    })
                     graph = params.build_workflow(reference, prefix)
                 else:
                     graph = video_workflow(reference, prompt, size, seed, prefix)

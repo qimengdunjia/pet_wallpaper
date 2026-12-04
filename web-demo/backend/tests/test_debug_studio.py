@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import time
+from dataclasses import replace
 from io import BytesIO
 from pathlib import Path
 
@@ -66,9 +67,9 @@ def _build_test_settings(tmp_path: Path) -> Settings:
     )
 
 
-def test_debug_endpoints_require_settings_token_and_return_meta_and_presets(tmp_path: Path):
-    """验证调试台接口需要密码令牌保护，元数据不泄露密钥，预设接口与线上规则一致。"""
-    app = create_app(_build_test_settings(tmp_path))
+def test_debug_endpoints_require_settings_token_and_return_generation_options(tmp_path: Path):
+    """验证调试台需要密码，元数据不泄露密钥，壁纸与桌宠设置按用途返回。"""
+    app = create_app(replace(_build_test_settings(tmp_path), kling_image_model="kling-4.0", kling_video_model="kling-4.0"))
     with TestClient(app) as client:
         assert client.get("/api/debug/meta").status_code == 401
         assert client.get("/api/debug/runs").status_code == 401
@@ -87,92 +88,33 @@ def test_debug_endpoints_require_settings_token_and_return_meta_and_presets(tmp_
         assert meta["comfyui"]["image_defaults"]["steps"] == 6
         assert meta["comfyui"]["video_defaults"]["lora_name"].endswith(".safetensors")
 
-        # 测试 ComfyUI 待机图预设（含配饰）
-        idle_preset = client.post(
-            "/api/debug/preset-prompt",
-            headers=headers,
-            json={
-                "provider": "comfyui",
-                "media_type": "image",
-                "preset": "idle",
-                "species": "dog",
-                "background": "pink",
-                "accessory": "bow-tie",
-            },
-        )
-        assert idle_preset.status_code == 200
-        idle_data = idle_preset.json()
-        assert "<Picture 1>" in idle_data["prompt"]
-        assert "<Picture 2>" in idle_data["prompt"]
-        assert "#FADEE4" in idle_data["prompt"]
-        assert idle_data["secondary_source"] == "accessory:bow-tie"
-        assert idle_data["recommended_params"] == {"width": 2560, "height": 1440}
+        idle = {"provider": "comfyui", "media_type": "image", "preset": "idle", "species": "dog"}
+        route = "/api/debug/generation-options"
+        assert client.post(route, json=idle).status_code == 401
+        assert client.put("/api/debug/generation-preset", headers=headers, json=idle).status_code in (404, 405)
+        assert client.post("/api/debug/preset-prompt", headers=headers, json=idle).status_code in (404, 405)
+        idle_data = client.post(route, headers=headers, json=idle).json()
+        assert "轻露一小截小舌尖" in idle_data["prompt"] and "<Picture 1>" in idle_data["prompt"]
+        assert "#A3CEF7" in idle_data["prompt"]
+        assert idle_data["params"]["width"] == 2560
+        assert idle_data["params"]["height"] == 1440
+        assert idle_data["named"] == {"prompt": {}, "params": {}}
+        assert client.put(route, headers=headers, json={**idle, "prompt": "模拟模式不能写入"}).status_code == 422
 
-        # 测试 Kling 正面照预设（1:1，使用 <<<image_1>>>）
-        portrait_preset = client.post(
-            "/api/debug/preset-prompt",
-            headers=headers,
-            json={
-                "provider": "kling",
-                "media_type": "image",
-                "preset": "portrait",
-                "species": "cat",
-            },
-        )
-        assert portrait_preset.status_code == 200
-        p_data = portrait_preset.json()
-        assert "<<<image_1>>>" in p_data["prompt"]
-        assert p_data["recommended_params"] == {"aspect_ratio": "1:1"}
-        assert p_data["secondary_source"] is None
+        portrait = {**idle, "provider": "kling", "preset": "portrait", "species": "cat"}
+        p_data = client.post(route, headers=headers, json=portrait).json()
+        assert "@image_1" in p_data["prompt"]
+        assert p_data["params"]["aspect_ratio"] == "1:1"
+        assert p_data["params"]["model_name"] == "kling-4.0"
 
-        # 测试 Kling 4.0 待机图预设（16:9，使用 @image_1 / @image_2）
-        v4_preset = client.post(
-            "/api/debug/preset-prompt",
-            headers=headers,
-            json={
-                "provider": "kling",
-                "media_type": "image",
-                "preset": "idle",
-                "species": "cat",
-                "accessory": "bow-tie",
-                "model_name": "kling-4.0",
-            },
-        )
-        assert v4_preset.status_code == 200
-        v4_data = v4_preset.json()
-        assert "@image_1" in v4_data["prompt"]
-        assert "@image_2" in v4_data["prompt"]
-        assert v4_data["recommended_params"] == {"aspect_ratio": "16:9"}
-
-        # 测试视频预设（开启与关闭装扮一致性约束）
-        vid_with = client.post(
-            "/api/debug/preset-prompt",
-            headers=headers,
-            json={
-                "provider": "kling",
-                "media_type": "video",
-                "preset": "left",
-                "species": "cat",
-                "include_decoration_constraint": True,
-            },
-        ).json()
-        vid_without = client.post(
-            "/api/debug/preset-prompt",
-            headers=headers,
-            json={
-                "provider": "kling",
-                "media_type": "video",
-                "preset": "left",
-                "species": "cat",
-                "include_decoration_constraint": False,
-            },
-        ).json()
-        assert "全程沿用首尾帧的背景颜色" in vid_with["prompt"]
-        assert "全程沿用首尾帧的背景颜色" not in vid_without["prompt"]
+        video = {**portrait, "media_type": "video", "preset": "left"}
+        v_data = client.post(route, headers=headers, json=video).json()
+        assert "全程沿用首尾帧的背景颜色" in v_data["prompt"]
+        assert "@start" in v_data["prompt"] and "@end" in v_data["prompt"]
 
         # 拖动图和拖动视频沿用正面悬空动态姿势与 3 秒连续循环，Kling 保留首尾帧引用。
         for provider in ("comfyui", "kling"):
-            drag_pose = client.post("/api/debug/preset-prompt", headers=headers, json={
+            drag_pose = client.post("/api/debug/generation-options", headers=headers, json={
                 "provider": provider, "media_type": "image", "preset": "desktop-drag-pose", "species": "dog",
                 "model_name": "kling-4.0",
             })
@@ -180,7 +122,7 @@ def test_debug_endpoints_require_settings_token_and_return_meta_and_presets(tmp_
             assert "身体悬空" in drag_pose.json()["prompt"]
             assert "正面朝向镜头" in drag_pose.json()["prompt"]
             assert "不侧身不歪头" in drag_pose.json()["prompt"]
-            drag_motion = client.post("/api/debug/preset-prompt", headers=headers, json={
+            drag_motion = client.post("/api/debug/generation-options", headers=headers, json={
                 "provider": provider, "media_type": "video", "preset": "desktop-drag", "species": "dog",
                 "model_name": "kling-4.0",
             })
@@ -190,9 +132,9 @@ def test_debug_endpoints_require_settings_token_and_return_meta_and_presets(tmp_
             assert "正面朝向镜头" in drag_motion.json()["prompt"]
             assert "正面悬空姿势与动作相位" in drag_motion.json()["prompt"]
             if provider == "comfyui":
-                assert drag_motion.json()["recommended_params"]["duration_seconds"] == 3.0
+                assert drag_motion.json()["params"]["duration_seconds"] == 3.0
             else:
-                assert drag_motion.json()["recommended_params"]["duration"] == 3
+                assert drag_motion.json()["params"]["duration"] == 3
             params = {"prompt": drag_motion.json()["prompt"], "use_same_last_frame": False, "last_frame_mode": "none"}
             rejected = client.post("/api/debug/runs", headers=headers, data={
                 "provider": provider, "media_type": "video", "scene": "desktop", "preset": "desktop-drag",

@@ -9,8 +9,6 @@ import type {
   DebugProvider,
   DebugRun,
   DebugScene,
-  DecorationAccessory,
-  DecorationBackground,
   DecorationChoice,
   DesktopPet,
   DesktopPetJob,
@@ -18,7 +16,8 @@ import type {
   Gender,
   GenerationJob,
   PetProfile,
-  PresetPromptResponse,
+  GenerationOptions,
+  KlingVideoParams,
   Species,
 } from "@/types";
 
@@ -251,39 +250,40 @@ export function fetchDebugMeta(token: string): Promise<DebugMeta> {
   });
 }
 
-/** 请求对应供应商、媒体类型和物种的壁纸或桌宠预设提示词。 */
-export function fetchDebugPresetPrompt(
-  token: string,
-  input: GenerationPresetTarget & {
-    background?: DecorationBackground;
-    accessory?: DecorationAccessory;
-    include_decoration_constraint?: boolean;
-    model_name?: string;
-    last_frame_mode?: "same" | "custom" | "none";
-    source_prompt?: string;
-    use_saved?: boolean;
-  },
-): Promise<PresetPromptResponse> {
-  return requestJson<PresetPromptResponse>("/api/debug/preset-prompt", {
-    method: "POST",
-    headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
-    body: JSON.stringify(input),
-  });
-}
-
-type GenerationPresetTarget = {
+type GenerationOptionsTarget = {
   provider: DebugProvider;
   media_type: DebugMediaType;
   preset: DebugPreset;
   species: DesktopPetSpecies;
 };
 
-/** 将当前模型参数写入指定正式生成预设，返回服务端保存结果。 */
-export function saveDebugGenerationPreset(
+/** 读取指定选择的默认提示词、参数以及命名项。 */
+export function fetchGenerationOptions(token: string, input: GenerationOptionsTarget): Promise<GenerationOptions> {
+  return requestJson<GenerationOptions>("/api/debug/generation-options", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+    body: JSON.stringify(input),
+  });
+}
+
+/** 根据可灵模型和尾帧模式转换提示词，返回显示文本。 */
+export function formatDebugPrompt(
   token: string,
-  input: GenerationPresetTarget & { background: DecorationBackground; params: Record<string, unknown> },
-): Promise<{ saved: boolean }> {
-  return requestJson("/api/debug/generation-preset", {
+  input: { prompt: string; media_type: DebugMediaType; model_name: string; last_frame_mode?: KlingVideoParams["last_frame_mode"] },
+): Promise<{ prompt: string }> {
+  return requestJson("/api/debug/prompt-format", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+    body: JSON.stringify(input),
+  });
+}
+
+/** 在指定用途单独保存提示词或参数，提供名称时保存为命名项。 */
+export function saveGenerationOption(
+  token: string,
+  input: GenerationOptionsTarget & { name?: string } & ({ prompt: string } | { params: Record<string, unknown> }),
+): Promise<GenerationOptions> {
+  return requestJson("/api/debug/generation-options", {
     method: "PUT",
     headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
     body: JSON.stringify(input),

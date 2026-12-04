@@ -13,6 +13,7 @@ from PIL import Image, ImageDraw
 
 from app.comfyui_workflows import OUTPUT_NODE
 from app.config import Settings
+from app.db import DemoDatabase
 from app.debug_runner import DebugRunner
 from app.main import create_app
 
@@ -78,15 +79,21 @@ def test_desktop_pet_resumes_generation_and_publishes_only_complete_model_bundle
             time.sleep(0.05)
         raise AssertionError(response)
 
-    with TestClient(create_app(settings)) as client:
+    app = create_app(settings)
+    # 保留旧版数据库中桌宠已保存的设置，禁止通过新入口写入壁纸生效项。
+    db: DemoDatabase = app.state.db
+    db.update_generation_options("comfyui", "dog", "desktop-music", lambda _: {
+        "prompt": "已保存的音乐动作", "sample_width": 384, "sample_height": 384,
+        "output_width": 384, "output_height": 384, "fps": 18,
+    })
+    with TestClient(app) as client:
         token = client.post("/api/settings/unlock", json={"password": "desktop-test"}).json()["token"]
         save_headers = {"Authorization": f"Bearer {token}"}
-        preset = {
-            "species": "dog", "provider": "comfyui", "media_type": "video", "preset": "desktop-music",
-            "params": {"prompt": "已保存的音乐动作", "sample_width": 384, "sample_height": 384,
-                       "output_width": 384, "output_height": 384, "fps": 18},
-        }
-        assert client.put("/api/debug/generation-preset", headers=save_headers, json=preset).status_code == 200
+        preset = {"species": "dog", "provider": "comfyui", "media_type": "video", "preset": "desktop-music"}
+        save_route = "/api/debug/generation-options"
+        changes = {**preset, "prompt": "桌宠调试用提示词"}
+        assert client.put(save_route, headers=save_headers, json=changes).status_code == 422
+        assert client.put(save_route, headers=save_headers, json={**changes, "name": "试用"}).status_code == 200
         first = client.post(route, headers=headers, data={"request_key": "first"})
         assert first.status_code == 202
         job = first.json()["job"]
@@ -97,8 +104,8 @@ def test_desktop_pet_resumes_generation_and_publishes_only_complete_model_bundle
         assert client.get(early_url, headers=headers).status_code == 404
         duplicate = client.post(route, headers=headers, data={"request_key": "duplicate"}).json()["job"]
         assert duplicate["id"] == job["id"]
-        preset["params"].update(prompt="更新后的音乐动作", fps=30)
-        assert client.put("/api/debug/generation-preset", headers=save_headers, json=preset).status_code == 200
+        db.update_generation_options("comfyui", "dog", "desktop-music",
+                                     lambda values: {**values, "prompt": "更新后的音乐动作", "fps": 30})
 
     blocked = False
     with TestClient(create_app(settings)) as client:
