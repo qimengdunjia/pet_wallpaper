@@ -25,9 +25,11 @@ __pycache__/
 /web-demo/frontend/dist/
 /web-demo/backend/data/
 
-# 算法验证的本地运行数据、输入输出素材与测试产物
+# 项目本地测试素材
+/test-assets/
+
+# 算法验证的本地运行数据、输出与测试产物
 /algorithm-lab/data/
-/algorithm-lab/inputs/
 /algorithm-lab/outputs/
 /algorithm-lab/output/
 .runtime/

@@ -12,6 +12,7 @@
 | [`web-demo/backend/`](web-demo/backend/README.md) | 基于 FastAPI + SQLite 的同源后端，提供档案管理、异步生成、Range 媒体流与状态恢复 |
 | [`web-demo/assets/`](web-demo/assets/README.md) | 公共过场（3 秒先导、7 秒追逐循环）、预置默认狗狗壁纸与猫狗样例素材 |
 | [`algorithm-lab/`](algorithm-lab/README.md) | 可灵网页验证、ComfyUI 宠物加载动画工作流、素材实验与离线回归 |
+| `test-assets/` | 项目通用测试素材（猫狗照片、多宠合拍与背景图，不入库） |
 | [`docs/`](docs/网页Demo开发文档.md) | 产品需求、网页 Demo 架构方案与验收文档 |
 | `scripts/` | 从仓库根目录启动与校验网页 Demo 及算法验证工具的脚本 |
 
@@ -66,4 +67,4 @@ bash scripts/run.sh
 bash scripts/test.sh
 ```
 
-本机算法配置与任务历史分别位于 `algorithm-lab/.env` 和 `algorithm-lab/data/jobs/`，实验输入、输出与工作流均归入 `algorithm-lab/`，Python 虚拟环境共用仓库根的 `.venv/`。
+项目通用测试素材位于 `test-assets/`（按 `cats/`、`dogs/`、`multi-pet/`、`backgrounds/` 分类），本机算法配置、任务历史、输出与工作流位于 `algorithm-lab/`，Python 虚拟环境共用仓库根的 `.venv/`。
