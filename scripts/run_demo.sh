@@ -9,13 +9,34 @@ if [[ ! -x "$PROJECT_ROOT/.venv/bin/python3" ]]; then
   exit 1
 fi
 
-if [[ ! -f "$PROJECT_ROOT/web-demo/frontend/dist/index.html" ]]; then
-  if [[ -d "$PROJECT_ROOT/web-demo/frontend/node_modules" ]]; then
-    echo "未检测到前端构建产物，正在执行 npm run build..."
-    (cd "$PROJECT_ROOT/web-demo/frontend" && npm run build)
-  else
+FRONTEND_DIR="$PROJECT_ROOT/web-demo/frontend"
+DIST_INDEX="$FRONTEND_DIR/dist/index.html"
+
+frontend_needs_build() {
+  if [[ ! -f "$DIST_INDEX" ]]; then
+    return 0
+  fi
+  if [[ -n "$(find "$FRONTEND_DIR" -maxdepth 1 \( -name 'index.html' -o -name 'package.json' -o -name 'package-lock.json' -o -name 'tsconfig*.json' -o -name 'vite.config.*' \) -newer "$DIST_INDEX" -print -quit)" ]]; then
+    return 0
+  fi
+  if [[ -d "$FRONTEND_DIR/src" ]] && [[ -n "$(find "$FRONTEND_DIR/src" -newer "$DIST_INDEX" -print -quit)" ]]; then
+    return 0
+  fi
+  if [[ -d "$FRONTEND_DIR/public" ]] && [[ -n "$(find "$FRONTEND_DIR/public" -newer "$DIST_INDEX" -print -quit)" ]]; then
+    return 0
+  fi
+  return 1
+}
+
+if frontend_needs_build; then
+  if [[ -d "$FRONTEND_DIR/node_modules" ]]; then
+    echo "检测到前端构建产物缺失或源码已更新，正在执行 npm run build..."
+    (cd "$FRONTEND_DIR" && npm run build)
+  elif [[ ! -f "$DIST_INDEX" ]]; then
     echo "提示：尚未构建前端静态文件（web-demo/frontend/dist）。"
     echo "可先执行：cd web-demo/frontend && npm install && npm run build"
+  else
+    echo "提示：检测到前端源码已更新，但缺少 node_modules，将继续使用现有 dist 产物。"
   fi
 fi
 
