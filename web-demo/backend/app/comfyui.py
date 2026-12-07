@@ -17,7 +17,7 @@ from PIL import Image
 from .comfyui_workflows import ComfyUIImageParams, ComfyUIVideoParams, OUTPUT_NODE, image_workflow, video_workflow
 from .config import Settings
 from .decoration import PORTRAIT_IMAGE_SIZE, portrait_prompt, render_saved_idle_prompt, styled_idle_prompt, styled_video_prompt
-from .generation_settings import default_generation_settings
+from .generation_settings import default_generation_settings, default_wallpaper_video_duration
 from .providers import BaseGenerationProvider, PersistRemoteFn, ProgressFn, ProviderError
 
 # 生图阶段（正面照与待机图）统一使用固定采样种子。
@@ -292,12 +292,15 @@ class ComfyUIGenerationProvider(BaseGenerationProvider):
                     else:
                         graph = image_workflow(reference, prompt, size, seed, prefix, accessory_reference=accessory_reference)
                 elif saved:
+                    default_duration = float(default_wallpaper_video_duration(pet["species"], stage))
                     params = ComfyUIVideoParams.model_validate({
-                        "output_width": size[0], "output_height": size[1], "seed": seed, **saved, "prompt": prompt,
+                        "output_width": size[0], "output_height": size[1], "seed": seed,
+                        "duration_seconds": default_duration, **saved, "prompt": prompt,
                     })
                     graph = params.build_workflow(reference, prefix)
                 else:
-                    graph = video_workflow(reference, prompt, size, seed, prefix)
+                    default_duration = float(default_wallpaper_video_duration(pet["species"], stage))
+                    graph = video_workflow(reference, prompt, size, seed, prefix, duration_seconds=default_duration)
                 task_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"pet-wallpaper-demo/{job_id}/{stage}"))
                 # 提交前落盘实例地址与任务 ID，重启后继续向原实例查询。
                 record = remote[stage] = {"state": "submitting", "provider_id": task_id, "base_url": endpoint}

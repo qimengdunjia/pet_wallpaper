@@ -48,6 +48,7 @@ from .decoration import (
     styled_idle_prompt,
     styled_video_prompt,
 )
+from .generation_settings import CAT_IDLE_VIDEO_DURATION, default_wallpaper_video_duration
 from .media import AssetValidationError, inspect_image, inspect_video
 from .providers import (
     KLING_IMAGE_4_REFS,
@@ -864,11 +865,15 @@ def build_preset_prompt(
             model=req.model_name or "kling-3.0",
             last_frame_mode=req.last_frame_mode,
         )
-    recommended = (
-        {"output_width": current_settings["video_width"], "output_height": current_settings["video_height"]}
-        if req.provider == "comfyui"
-        else {}
-    )
+    default_duration = default_wallpaper_video_duration(req.species, req.preset)
+    if req.provider == "comfyui":
+        recommended = {
+            "output_width": current_settings["video_width"],
+            "output_height": current_settings["video_height"],
+            "duration_seconds": float(default_duration),
+        }
+    else:
+        recommended = {"duration": default_duration} if req.species == "cat" and req.preset == "idle-video" else {}
     return {
         "prompt": prompt,
         "source_prompt": source_prompt,  # 保留原文，切换模型时无需反向转换已渲染的文字。
@@ -1164,6 +1169,7 @@ def build_debug_meta(settings: Settings, current_generation_settings: dict) -> d
                 prompt=current_generation_settings["prompts"]["cat"]["idle"],
                 output_width=current_generation_settings["video_width"],
                 output_height=current_generation_settings["video_height"],
+                duration_seconds=float(CAT_IDLE_VIDEO_DURATION),
             ).model_dump(exclude={"custom_workflow"}),
             "suggested_models": {
                 "image_unets": [DEFAULT_IMAGE_UNET],
@@ -1196,7 +1202,11 @@ def build_debug_meta(settings: Settings, current_generation_settings: dict) -> d
                 ),
                 model=settings.kling_video_model,
                 resolution=settings.kling_video_resolution,
-                duration=settings.kling_video_duration,
+                duration=(
+                    CAT_IDLE_VIDEO_DURATION
+                    if settings.kling_video_duration == Settings.kling_video_duration
+                    else settings.kling_video_duration
+                ),
             ).model_dump(exclude={"extra_settings"}),
             "suggested_models": {
                 "image_models": ["kling-v3-omni", "kling-image-o1", "kling-4.0"],

@@ -721,7 +721,7 @@ class KlingGenerationProvider(BaseGenerationProvider):
         update_progress: ProgressFn,
     ) -> tuple[Path, dict[str, Path]]:
         """按 job 快照和 pet 物种生成或恢复任务，回调保存状态和进度，返回成品图与各段视频的本地路径。"""
-        from .generation_settings import default_generation_settings
+        from .generation_settings import default_generation_settings, default_wallpaper_video_duration
 
         output_dir.mkdir(parents=True, exist_ok=True)
         remote = dict(job.get("remote_tasks") or {})
@@ -839,9 +839,14 @@ class KlingGenerationProvider(BaseGenerationProvider):
                     prompt = saved.get("prompt", prompts[prompt_key])
                     if decoration:
                         prompt = styled_video_prompt(prompt)
+                    stage_duration = (
+                        default_wallpaper_video_duration(species, stage, duration)
+                        if duration == Settings.kling_video_duration
+                        else duration
+                    )
                     provider_id = await self._submit_action_video(
                         idle_path, prompt, model=saved.get("model", model),
-                        resolution=saved.get("resolution", resolution), duration=saved.get("duration", duration),
+                        resolution=saved.get("resolution", resolution), duration=saved.get("duration", stage_duration),
                         auto_format_prompt=saved.get("auto_format_prompt", True), multi_shot=saved.get("multi_shot", False),
                         before_submit=partial(
                             save_record, stage, state="submitting", external_id=f"{job['id']}-{stage}",

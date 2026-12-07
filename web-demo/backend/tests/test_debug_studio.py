@@ -1226,3 +1226,34 @@ def test_named_prompt_sync_and_format_conversion_across_providers(tmp_path: Path
             route, headers=headers, json={**dog_kling, "name": "旧存量", "prompt": "@image_1 狗狗新版。"},
         ).status_code == 200
         assert client.post(route, headers=headers, json=dog_comfy).json()["named"]["prompt"]["旧存量"] == "<Picture 1> 狗狗新版。"
+
+
+def test_cat_wallpaper_idle_video_defaults_to_3_seconds(tmp_path):
+    """猫咪壁纸待机动画默认时长为 3 秒，狗狗待机与其他交互动作保持 4 秒。"""
+    settings = _build_test_settings(tmp_path)
+    defaults = default_generation_settings("comfyui")
+
+    comfy_cat_idle = build_preset_prompt(
+        PresetPromptRequest(provider="comfyui", media_type="video", preset="idle-video", species="cat"),
+        defaults,
+    )
+    kling_cat_idle = build_preset_prompt(
+        PresetPromptRequest(provider="kling", media_type="video", preset="idle-video", species="cat"),
+        defaults,
+    )
+    comfy_dog_idle = build_preset_prompt(
+        PresetPromptRequest(provider="comfyui", media_type="video", preset="idle-video", species="dog"),
+        defaults,
+    )
+    comfy_cat_left = build_preset_prompt(
+        PresetPromptRequest(provider="comfyui", media_type="video", preset="left", species="cat"),
+        defaults,
+    )
+    assert comfy_cat_idle["recommended_params"]["duration_seconds"] == 3.0
+    assert kling_cat_idle["recommended_params"] == {"duration": 3}
+    assert comfy_dog_idle["recommended_params"]["duration_seconds"] == 4.0
+    assert comfy_cat_left["recommended_params"]["duration_seconds"] == 4.0
+
+    meta = build_debug_meta(settings, defaults)
+    assert meta["comfyui"]["video_defaults"]["duration_seconds"] == 3.0
+    assert meta["kling"]["video_defaults"]["duration"] == 3
