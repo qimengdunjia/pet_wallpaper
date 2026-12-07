@@ -150,6 +150,7 @@ export interface ProductionProviders {
 }
 export type DebugPreset =
   | "portrait" | "idle" | "idle-video" | "left" | "center" | "right"
+  | "poke" | "belly-rub" | "lick-left-paw" | "lick-right-paw" | "yarn-ball" | "cat-teaser"
   | "desktop-idle" | "desktop-drag-pose" | "desktop-idle-video" | "desktop-music" | "desktop-click" | "desktop-drag";
 export type DebugRunStatus = "queued" | "running" | "ready" | "failed" | "cancelled";
 

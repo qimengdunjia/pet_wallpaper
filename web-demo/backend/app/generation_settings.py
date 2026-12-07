@@ -19,12 +19,23 @@ DEFAULT_IMAGE_HEIGHT = 1440
 DEFAULT_VIDEO_WIDTH = 1920
 DEFAULT_VIDEO_HEIGHT = 1080
 CAT_IDLE_VIDEO_DURATION = 3
+# 灵动按键新增壁纸动作的默认时长（秒，最少 3 秒），按动作幅度与往返节奏区分。
+WALLPAPER_ACTION_DURATIONS: dict[str, int] = {
+    "poke": 3,
+    "belly-rub": 6,
+    "lick-left-paw": 4,
+    "lick-right-paw": 4,
+    "yarn-ball": 6,
+    "cat-teaser": 5,
+}
 
 
 def default_wallpaper_video_duration(species: str, stage: str, fallback: int = 4) -> int:
-    """返回壁纸视频阶段的默认时长（秒）；猫咪待机动画默认 3 秒。"""
+    """返回壁纸视频阶段的默认时长（秒）；猫咪待机动画默认 3 秒，灵动交互动作按动作区分时长。"""
     if species == "cat" and stage == "idle-video":
         return CAT_IDLE_VIDEO_DURATION
+    if stage in WALLPAPER_ACTION_DURATIONS:
+        return WALLPAPER_ACTION_DURATIONS[stage]
     return fallback
 
 

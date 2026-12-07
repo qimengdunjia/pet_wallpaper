@@ -62,7 +62,6 @@ const provider = ref<DebugProvider>("comfyui");
 const mediaType = ref<DebugMediaType>("image");
 
 const imagePresetKind = ref<"portrait" | "idle">("idle");
-const videoPresetKind = ref<"idle-video" | "left" | "center" | "right">("idle-video");
 const desktopImageSlots = [
   { id: "desktop-idle", label: "待机图 (1:1)" },
   { id: "desktop-drag-pose", label: "拖动姿势图 (1:1)" },
@@ -78,7 +77,15 @@ const wallpaperVideoSlots = [
   { id: "left", label: "左侧" },
   { id: "center", label: "中央" },
   { id: "right", label: "右侧" },
+  { id: "poke", label: "戳一戳" },
+  { id: "belly-rub", label: "摸肚子" },
+  { id: "lick-left-paw", label: "舔左前爪" },
+  { id: "lick-right-paw", label: "舔右前爪" },
+  { id: "yarn-ball", label: "扔毛线球" },
+  { id: "cat-teaser", label: "逗猫" },
 ] as const;
+type WallpaperVideoPreset = typeof wallpaperVideoSlots[number]["id"];
+const videoPresetKind = ref<WallpaperVideoPreset>("idle-video");
 const desktopVideoSlots = [
   { id: "desktop-idle-video", label: "待机动作" },
   { id: "desktop-music", label: "音乐播放" },
@@ -2395,6 +2402,7 @@ onBeforeUnmount(() => {
 .segment-group,
 .mini-segment {
   display: inline-flex;
+  flex-wrap: wrap;
   padding: 4px;
   border-radius: 12px;
   background: var(--surface-input);

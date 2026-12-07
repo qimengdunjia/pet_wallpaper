@@ -48,7 +48,11 @@ from .decoration import (
     styled_idle_prompt,
     styled_video_prompt,
 )
-from .generation_settings import CAT_IDLE_VIDEO_DURATION, default_wallpaper_video_duration
+from .generation_settings import (
+    CAT_IDLE_VIDEO_DURATION,
+    WALLPAPER_ACTION_DURATIONS,
+    default_wallpaper_video_duration,
+)
 from .media import AssetValidationError, inspect_image, inspect_video
 from .prompt_templates import load_prompt_templates
 from .providers import (
@@ -79,6 +83,7 @@ DebugScene = Literal["wallpaper", "desktop"]
 DebugSpecies = Literal["cat", "dog", "bird", "multi"]
 DebugPreset = Literal[
     "portrait", "idle", "idle-video", "left", "center", "right",
+    "poke", "belly-rub", "lick-left-paw", "lick-right-paw", "yarn-ball", "cat-teaser",
     "desktop-idle", "desktop-drag-pose", "desktop-idle-video", "desktop-music", "desktop-click", "desktop-drag",
 ]
 
@@ -88,6 +93,24 @@ DESKTOP_VIDEO_DURATION = 4
 DESKTOP_DRAG_VIDEO_DURATION = 3
 DESKTOP_SPECIES_NAMES = {"cat": "猫咪", "dog": "狗狗", "bird": "鸟"}
 WALLPAPER_SPECIES_NAMES = {"cat": "猫咪", "dog": "狗狗", "multi": "多宠"}
+WALLPAPER_VIDEO_SLOTS = {
+    "idle-video": ("idle", "待机动画"),
+    "left": ("left", "左侧交互"),
+    "center": ("center", "中央交互"),
+    "right": ("right", "右侧交互"),
+    "poke": ("poke", "戳一戳"),
+    "belly-rub": ("belly-rub", "摸肚子"),
+    "lick-left-paw": ("lick-left-paw", "舔左前爪"),
+    "lick-right-paw": ("lick-right-paw", "舔右前爪"),
+    "yarn-ball": ("yarn-ball", "扔毛线球"),
+    "cat-teaser": ("cat-teaser", "逗猫"),
+}
+WALLPAPER_FULL_BODY_VIDEO_PRESETS = {"belly-rub", "yarn-ball", "cat-teaser"}
+WALLPAPER_COMFYUI_EXTRA_PARAMS: dict[tuple[str, str], dict[str, Any]] = {
+    ("cat", "poke"): {"soundscape": "Soft, gentle, rhythmic cat purring sound."},
+    ("dog", "poke"): {"soundscape": "Soft, gentle, contented breathing and quiet cozy rumble."},
+    ("multi", "poke"): {"soundscape": "Soft, gentle, rhythmic purring and relaxed cozy breathing."},
+}
 DESKTOP_CHROMA = {"cat": "00FF00", "dog": "00FF00", "bird": "0000FF"}  # 蓝幕保留鹦鹉的绿色羽毛
 DESKTOP_VIDEO_LABELS = {
     "desktop-idle-video": "待机动作",
@@ -440,7 +463,11 @@ def validate_active_generation_prompt(
                 validate_debug_prompt(params.model_copy(update={"prompt": styled}),
                                       has_secondary=accessory != "none", run_id="default")
     elif isinstance(params, KlingVideoParams):
-        styled = styled_video_prompt(params.prompt, templates=templates)
+        styled = styled_video_prompt(
+            params.prompt,
+            templates=templates,
+            full_body=target.preset in WALLPAPER_FULL_BODY_VIDEO_PRESETS,
+        )
         validate_debug_prompt(params.model_copy(update={"prompt": styled}), has_secondary=False, run_id="default")
 
 
@@ -534,14 +561,20 @@ def build_preset_prompt(
             ),
         }
 
-    slot_map = {"idle-video": "idle", "left": "left", "center": "center", "right": "right"}
-    slot_names = {"idle-video": "待机动画", "left": "左侧交互", "center": "中央交互", "right": "右侧交互"}
-    prompt_key = slot_map.get(req.preset, "idle")
+    prompt_key, slot_name = WALLPAPER_VIDEO_SLOTS.get(req.preset, ("idle", req.preset))
     base = (
         templates["wallpaper.multi"][prompt_key]
         if req.species == "multi" else prompts[req.species][prompt_key]
     )
-    source_prompt = styled_video_prompt(base, templates=templates) if req.include_decoration_constraint else base
+    source_prompt = (
+        styled_video_prompt(
+            base,
+            templates=templates,
+            full_body=req.preset in WALLPAPER_FULL_BODY_VIDEO_PRESETS,
+        )
+        if req.include_decoration_constraint
+        else base
+    )
     prompt = source_prompt
     if req.provider == "kling":
         prompt = normalize_kling_video_prompt(
@@ -555,15 +588,20 @@ def build_preset_prompt(
             "output_width": current_settings["video_width"],
             "output_height": current_settings["video_height"],
             "duration_seconds": float(default_duration),
+            **WALLPAPER_COMFYUI_EXTRA_PARAMS.get((req.species, req.preset), {}),
         }
     else:
-        recommended = {"duration": default_duration} if req.species == "cat" and req.preset == "idle-video" else {}
+        has_custom_duration = (
+            (req.species == "cat" and req.preset == "idle-video")
+            or req.preset in WALLPAPER_ACTION_DURATIONS
+        )
+        recommended = {"duration": default_duration} if has_custom_duration else {}
     return {
         "prompt": prompt,
         "source_prompt": source_prompt,  # 保留原文，切换模型时无需反向转换已渲染的文字。
         "recommended_params": recommended,
         "secondary_source": None,
-        "preset_label": f"{slot_names.get(req.preset, req.preset)} · {label}",
+        "preset_label": f"{slot_name} · {label}",
     }
 
 

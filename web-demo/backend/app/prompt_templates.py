@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 from collections.abc import Iterable, Iterator
@@ -13,6 +14,31 @@ from tempfile import NamedTemporaryFile
 # 随代码发布的初始化模板。已有实例统一从自己的数据目录读取。
 DEFAULT_PROMPTS_PATH = Path(__file__).resolve().parents[1] / "prompts.default.json"
 PROMPT_FIELDS = {"prompt", "background"}  # 背景是待机图提示词的替换值，跟随提示词保存。
+
+
+def _load_default_catalog() -> dict:
+    """读取随代码发布的默认提示词配置。"""
+    return json.loads(DEFAULT_PROMPTS_PATH.read_text(encoding="utf-8"))
+
+
+def _fill_missing_defaults(catalog: dict) -> bool:
+    """为存量 prompts.json 补齐随代码新增的默认提示词条目，不覆盖已有自定义内容。"""
+    defaults = _load_default_catalog()
+    active = catalog.setdefault("active", {})
+    changed = False
+    for section, prompts in defaults.get("active", {}).items():
+        target_section = active.setdefault(section, {})
+        for key, entry in prompts.items():
+            if key not in target_section:
+                target_section[key] = copy.deepcopy(entry)
+                changed = True
+            elif isinstance(target_section[key], dict) and "prompt" not in target_section[key] and "prompt" in entry:
+                target_section[key]["prompt"] = entry["prompt"]
+                changed = True
+    if "named" not in catalog:
+        catalog["named"] = {}
+        changed = True
+    return changed
 
 
 def prompt_scope(provider: str, species: str, preset: str) -> str:
@@ -76,7 +102,9 @@ class PromptStore:
 
     def read(self) -> dict:
         """读取当前配置，返回生效提示词 active 和命名提示词 named。"""
-        return _upgrade_layout(self._read_raw())
+        catalog = _upgrade_layout(self._read_raw())
+        _fill_missing_defaults(catalog)
+        return catalog
 
     def _read_raw(self) -> dict:
         """读取原始布局，供启动时判断是否需要迁移。"""
@@ -89,9 +117,11 @@ class PromptStore:
     def import_legacy(self, active: dict, named: dict) -> None:
         """持锁时初始化文件并导入旧库的 active 和 named，已有文件中的设置优先。"""
         catalog = self._read_raw()
-        if not active and not named and "defaults" not in catalog and self.path.exists():
-            return
+        needs_upgrade = "defaults" in catalog
         catalog = _upgrade_layout(catalog)
+        filled = _fill_missing_defaults(catalog)
+        if not active and not named and not needs_upgrade and not filled and self.path.exists():
+            return
         _merge_legacy_active(catalog, active)
         for scope, entries in named.items():
             saved = catalog["named"].setdefault(scope, {})

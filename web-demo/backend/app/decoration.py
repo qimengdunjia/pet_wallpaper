@@ -88,11 +88,18 @@ def styled_idle_prompt(
     )
 
 
-def styled_video_prompt(base_prompt: str, *, templates: dict[str, dict[str, str]] | None = None) -> str:
+def styled_video_prompt(
+    base_prompt: str,
+    *,
+    templates: dict[str, dict[str, str]] | None = None,
+    full_body: bool = False,
+) -> str:
     """用模板为 base_prompt 补充待机图外观一致性要求，返回完整视频提示词。"""
     if templates is None:
         templates = load_prompt_templates()
-    constraint = "\n" + templates["decoration"]["video_suffix"]
+    decoration = templates["decoration"]
+    suffix_key = "video_suffix_full_body" if full_body and "video_suffix_full_body" in decoration else "video_suffix"
+    constraint = "\n" + decoration[suffix_key]
     return base_prompt if constraint in base_prompt else base_prompt + constraint
 
 
