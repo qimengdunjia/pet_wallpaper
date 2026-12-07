@@ -122,6 +122,16 @@ def normalize_kling_image_refs(prompt: str, *, model_name: str = "kling-v3-omni"
     return prompt
 
 
+def normalize_comfyui_image_refs(prompt: str) -> str:
+    """将图片提示词中的可灵或非标准参考图占位符统一转换为 ComfyUI 的 <Picture 1>/<Picture 2>。"""
+    prompt = _IMAGE_PICTURE_1_RE.sub("<Picture 1>", prompt)
+    prompt = _IMAGE_PICTURE_2_RE.sub("<Picture 2>", prompt)
+    prompt = prompt.replace(KLING_IMAGE_REFS[0], "<Picture 1>").replace(KLING_IMAGE_REFS[1], "<Picture 2>")
+    prompt = _AT_IMAGE_1_RE.sub("<Picture 1>", prompt)
+    prompt = _AT_IMAGE_2_RE.sub("<Picture 2>", prompt)
+    return prompt
+
+
 def format_kling_image_prompt(
     prompt: str, *, has_accessory: bool = False, model_name: str = "kling-v3-omni",
 ) -> str:
@@ -235,9 +245,11 @@ def normalize_kling_video_prompt(
             prompt = _PICTURE_1_RE.sub("@start", prompt)
             prompt = _PICTURE_2_RE.sub("末尾画面", prompt)
             prompt = _AT_END_RE.sub("末尾画面", prompt)
+            prompt = prompt.replace("首帧参考图", "@start")
             return prompt
         prompt = _PICTURE_1_RE.sub("@start", prompt)
         prompt = _PICTURE_2_RE.sub("@end", prompt)
+        prompt = prompt.replace("首帧参考图", "@start").replace("尾帧参考图", "@end")
         return prompt
 
     end_phrase = "末尾画面" if last_frame_mode == "none" else "尾帧"
@@ -248,6 +260,14 @@ def normalize_kling_video_prompt(
     prompt = _PICTURE_2_RE.sub(end_ref, prompt)
     prompt = _AT_START_RE.sub("首帧参考图", prompt)
     prompt = _AT_END_RE.sub(end_ref, prompt)
+    return prompt
+
+
+def normalize_comfyui_video_prompt(prompt: str) -> str:
+    """将视频提示词中的可灵参考帧占位符统一转换为 ComfyUI 的 <Picture 1>/<Picture 2>。"""
+    prompt = _AT_START_RE.sub("<Picture 1>", prompt)
+    prompt = _AT_END_RE.sub("<Picture 2>", prompt)
+    prompt = prompt.replace("首帧参考图", "<Picture 1>").replace("尾帧参考图", "<Picture 2>")
     return prompt
 
 

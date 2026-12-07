@@ -325,11 +325,21 @@ class DemoDatabase:
         self, provider: str, species: str, preset: str, kind: str, name: str, value: str | dict,
     ) -> None:
         """保存指定范围内的命名提示词或参数 value，同类同名时更新内容。"""
+        self.save_named_generation_options([(provider, species, preset, kind, name, value)])
+
+    def save_named_generation_options(
+        self, entries: list[tuple[str, str, str, str, str, str | dict]],
+    ) -> None:
+        """在单个事务内批量保存或更新命名提示词或参数。"""
+        rows = [
+            (provider, species, preset, kind, name, json.dumps(value, ensure_ascii=False))
+            for provider, species, preset, kind, name, value in entries
+        ]
         with self._lock, self._conn:
-            self._conn.execute(
+            self._conn.executemany(
                 "INSERT INTO named_generation_options VALUES (?, ?, ?, ?, ?, ?) "
                 "ON CONFLICT(provider, species, preset, kind, name) DO UPDATE SET value_json = excluded.value_json",
-                (provider, species, preset, kind, name, json.dumps(value, ensure_ascii=False)),
+                rows,
             )
 
     def close(self) -> None:

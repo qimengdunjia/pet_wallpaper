@@ -1117,3 +1117,112 @@ def test_generation_options_diff_storage_reset_and_accessory_sync(tmp_path: Path
         assert reset_all["custom_prompt"] is False and reset_all["custom_params"] is False
         assert reset_all["params"]["steps"] == initial["params"]["steps"]
         assert "idle" not in app.state.db.get_generation_presets("comfyui", "multi")
+
+
+def test_named_prompt_sync_and_format_conversion_across_providers(tmp_path: Path):
+    """验证在 ComfyUI 或可灵任意分支新建/更新命名提示词时，另一分支自动同步并完成格式转换。"""
+    app = create_app(_build_test_settings(tmp_path))
+    with TestClient(app) as client:
+        headers = {"Authorization": f"Bearer {_unlock(client)}"}
+        route = "/api/debug/generation-options"
+        comfy_idle = {"provider": "comfyui", "media_type": "image", "preset": "idle", "species": "cat"}
+        kling_idle = {**comfy_idle, "provider": "kling"}
+        comfy_video = {"provider": "comfyui", "media_type": "video", "preset": "idle-video", "species": "cat"}
+        kling_video = {**comfy_video, "provider": "kling"}
+
+        # 1. ComfyUI 新建图片命名提示词 -> 可灵自动同步并按默认 kling-v3-omni 转为 <<<image_1>>>/<<<image_2>>>
+        res = client.put(
+            route,
+            headers=headers,
+            json={**comfy_idle, "name": "侧卧", "prompt": "<Picture 1> 猫咪侧卧，<Picture 2> 佩戴蝴蝶结。"},
+        )
+        assert res.status_code == 200
+        assert res.json()["named"]["prompt"]["侧卧"] == "<Picture 1> 猫咪侧卧，<Picture 2> 佩戴蝴蝶结。"
+
+        kling_opts = client.post(route, headers=headers, json=kling_idle).json()
+        assert kling_opts["named"]["prompt"]["侧卧"] == "<<<image_1>>> 猫咪侧卧，<<<image_2>>> 佩戴蝴蝶结。"
+        assert kling_opts["named"]["params"] == {}
+
+        # 切换可灵默认生图模型为 kling-4.0 后，查询返回自动适配 @image_1/@image_2
+        assert client.put(
+            route, headers=headers, json={**kling_idle, "params": {"model_name": "kling-4.0"}},
+        ).status_code == 200
+        kling_v4_img = client.post(route, headers=headers, json=kling_idle).json()
+        assert kling_v4_img["named"]["prompt"]["侧卧"] == "@image_1 猫咪侧卧，@image_2 佩戴蝴蝶结。"
+
+        # 2. 可灵新建图片命名提示词（<<<image_1>>> 与 @image_1）-> ComfyUI 自动同步并转为 <Picture 1>/<Picture 2>
+        assert client.put(
+            route,
+            headers=headers,
+            json={**kling_idle, "name": "可灵俯卧", "prompt": "<<<image_1>>> 俯卧特写，<<<image_2>>> 墨镜。"},
+        ).status_code == 200
+        assert client.put(
+            route,
+            headers=headers,
+            json={**kling_idle, "name": "可灵仰躺", "prompt": "@image_1 仰躺卖萌，@image_2 圣诞帽。"},
+        ).status_code == 200
+        comfy_opts = client.post(route, headers=headers, json=comfy_idle).json()
+        assert comfy_opts["named"]["prompt"]["可灵俯卧"] == "<Picture 1> 俯卧特写，<Picture 2> 墨镜。"
+        assert comfy_opts["named"]["prompt"]["可灵仰躺"] == "<Picture 1> 仰躺卖萌，<Picture 2> 圣诞帽。"
+
+        # 命名参数仍按分支独立，不跨供应商串味
+        assert client.put(
+            route, headers=headers, json={**comfy_idle, "name": "高步数", "params": {"steps": 10}},
+        ).status_code == 200
+        assert "高步数" in client.post(route, headers=headers, json=comfy_idle).json()["named"]["params"]
+        assert client.post(route, headers=headers, json=kling_idle).json()["named"]["params"] == {}
+
+        # 3. ComfyUI 新建视频命名提示词 -> 可灵自动同步为 首帧参考图/尾帧参考图（默认 kling-3.0）与 @start/@end（kling-4.0）
+        video_prompt = "以 <Picture 1> 为首帧，回到 <Picture 1>（首帧 <Picture 1> 与尾帧 <Picture 2>）。"
+        assert client.put(
+            route, headers=headers, json={**comfy_video, "name": "慢眨眼", "prompt": video_prompt},
+        ).status_code == 200
+        kling_v3 = client.post(route, headers=headers, json=kling_video).json()
+        assert kling_v3["named"]["prompt"]["慢眨眼"] == "以 首帧参考图 为首帧，回到 首帧参考图（首帧与尾帧）。"
+
+        assert client.put(
+            route, headers=headers, json={**kling_video, "params": {"model": "kling-4.0"}},
+        ).status_code == 200
+        kling_v4 = client.post(route, headers=headers, json=kling_video).json()
+        assert kling_v4["named"]["prompt"]["慢眨眼"] == "以 @start 为首帧，回到 @start（首帧 @start 与尾帧 @end）。"
+
+        # 4. 可灵新建视频命名提示词（@start/@end 与 首帧参考图/尾帧参考图）-> ComfyUI 自动转为 <Picture 1>/<Picture 2>
+        assert client.put(
+            route,
+            headers=headers,
+            json={**kling_video, "name": "可灵摇尾", "prompt": "从 @start 起动，最终衔接 @end。"},
+        ).status_code == 200
+        assert client.put(
+            route,
+            headers=headers,
+            json={**kling_video, "name": "可灵3动作", "prompt": "从 首帧参考图 起动，最终回到 尾帧参考图。"},
+        ).status_code == 200
+        comfy_vid_opts = client.post(route, headers=headers, json=comfy_video).json()
+        assert comfy_vid_opts["named"]["prompt"]["可灵摇尾"] == "从 <Picture 1> 起动，最终衔接 <Picture 2>。"
+        assert comfy_vid_opts["named"]["prompt"]["可灵3动作"] == "从 <Picture 1> 起动，最终回到 <Picture 2>。"
+
+        # kling-3.0 格式文本经 /api/debug/prompt-format 切回 kling-4.0 时自动转回 @start/@end
+        reformatted = client.post(
+            "/api/debug/prompt-format",
+            headers=headers,
+            json={
+                "prompt": "从 首帧参考图 起动，最终回到 尾帧参考图。",
+                "media_type": "video",
+                "model_name": "kling-4.0",
+                "last_frame_mode": "same",
+            },
+        ).json()
+        assert reformatted["prompt"] == "从 @start 起动，最终回到 @end。"
+
+        # 5. 历史单边存量数据兼容 + 同名在另一分支更新时双边同步
+        app.state.db.save_named_generation_option(
+            "comfyui", "dog", "portrait", "prompt", "旧存量", "<Picture 1> 狗狗旧存量。",
+        )
+        dog_kling = {"provider": "kling", "media_type": "image", "preset": "portrait", "species": "dog"}
+        dog_comfy = {**dog_kling, "provider": "comfyui"}
+        assert client.post(route, headers=headers, json=dog_kling).json()["named"]["prompt"]["旧存量"] == "<<<image_1>>> 狗狗旧存量。"
+
+        assert client.put(
+            route, headers=headers, json={**dog_kling, "name": "旧存量", "prompt": "@image_1 狗狗新版。"},
+        ).status_code == 200
+        assert client.post(route, headers=headers, json=dog_comfy).json()["named"]["prompt"]["旧存量"] == "<Picture 1> 狗狗新版。"

@@ -53,10 +53,14 @@ from .providers import (
     KLING_IMAGE_4_REFS,
     KLING_IMAGE_REFS,
     ProviderError,
+    _PICTURE_1_RE,
+    _PICTURE_2_RE,
     _encode_kling_image,
     build_kling_image_payload,
     format_kling_image_prompt,
     format_kling_video_prompt,
+    normalize_comfyui_image_refs,
+    normalize_comfyui_video_prompt,
     normalize_kling_image_refs,
     normalize_kling_video_prompt,
     parse_kling4_task_outputs,
@@ -985,6 +989,133 @@ def reset_generation_option_state(saved: dict, kind: Literal["prompt", "params"]
     if kind == "prompt":
         return {key: value for key, value in saved.items() if key not in {"prompt", "background"}}
     return {key: value for key, value in saved.items() if key in {"prompt", "background"}}
+
+
+def other_debug_provider(provider: DebugProvider) -> DebugProvider:
+    """返回与 provider 对应的另一个调试台供应商分支。"""
+    return "kling" if provider == "comfyui" else "comfyui"
+
+
+def _target_prompt_format_options(
+    provider: DebugProvider, media_type: DebugMediaType, settings: Settings, saved: dict,
+) -> tuple[str | None, Literal["same", "custom", "none"]]:
+    """解析目标供应商当前生效的模型名与视频尾帧模式，供跨分支提示词格式转换使用。"""
+    if provider != "kling":
+        return None, "same"
+    if media_type == "image":
+        return saved.get("model_name", settings.kling_image_model), "same"
+    return saved.get("model", settings.kling_video_model), saved.get("last_frame_mode", "same")
+
+
+def format_prompt_for_provider(
+    prompt: str,
+    *,
+    provider: DebugProvider,
+    media_type: DebugMediaType,
+    model_name: str | None = None,
+    last_frame_mode: Literal["same", "custom", "none"] = "same",
+) -> str:
+    """将提示词参考图/首尾帧占位符转换为目标供应商与媒体类型对应的格式。"""
+    if provider == "comfyui":
+        return normalize_comfyui_image_refs(prompt) if media_type == "image" else normalize_comfyui_video_prompt(prompt)
+    if media_type == "image":
+        return normalize_kling_image_refs(prompt, model_name=model_name or "kling-v3-omni")
+    return normalize_kling_video_prompt(prompt, model=model_name or "kling-3.0", last_frame_mode=last_frame_mode)
+
+
+def resolve_named_prompt_pair(
+    target: GenerationOptionsTarget,
+    prompt: str,
+    settings: Settings,
+    saved_by_provider: dict[DebugProvider, dict],
+) -> dict[DebugProvider, str]:
+    """为当前分支与另一分支生成各自对应格式的命名提示词，实现双向同步保存。"""
+    other = other_debug_provider(target.provider)
+    current_saved = saved_by_provider.get(target.provider, {})
+    other_saved = saved_by_provider.get(other, {})
+    current_model, current_tail = _target_prompt_format_options(
+        target.provider, target.media_type, settings, current_saved,
+    )
+    other_model, other_tail = _target_prompt_format_options(
+        other, target.media_type, settings, other_saved,
+    )
+    has_comfy_ref = bool(_PICTURE_1_RE.search(prompt) or _PICTURE_2_RE.search(prompt))
+    if target.provider == "kling" and not has_comfy_ref:
+        current_prompt = prompt
+    else:
+        current_prompt = format_prompt_for_provider(
+            prompt,
+            provider=target.provider,
+            media_type=target.media_type,
+            model_name=current_model,
+            last_frame_mode=current_tail,
+        )
+    other_prompt = format_prompt_for_provider(
+        prompt,
+        provider=other,
+        media_type=target.media_type,
+        model_name=other_model,
+        last_frame_mode=other_tail,
+    )
+    return {target.provider: current_prompt, other: other_prompt}
+
+
+def build_named_generation_options(
+    target: GenerationOptionsTarget,
+    settings: Settings,
+    saved: dict,
+    current_named: dict,
+    other_named: dict,
+    *,
+    auto_format_prompt: bool = True,
+) -> dict[str, dict]:
+    """合并本分支与另一分支的命名提示词并按本分支格式转换，参数仍保持各自独立。"""
+    model_name, last_frame_mode = _target_prompt_format_options(target.provider, target.media_type, settings, saved)
+    prompts = dict(current_named.get("prompt", {}))
+    for name, text in other_named.get("prompt", {}).items():
+        if name not in prompts and isinstance(text, str):
+            prompts[name] = format_prompt_for_provider(
+                text,
+                provider=target.provider,
+                media_type=target.media_type,
+                model_name=model_name,
+                last_frame_mode=last_frame_mode,
+            )
+    if target.provider == "kling" and auto_format_prompt:
+        other_prompts = other_named.get("prompt", {})
+        formatted_prompts: dict[str, Any] = {}
+        for name, text in prompts.items():
+            if not isinstance(text, str):
+                formatted_prompts[name] = text
+                continue
+            source = text
+            other_text = other_prompts.get(name)
+            if (
+                target.media_type == "video"
+                and model_name == "kling-4.0"
+                and isinstance(other_text, str)
+                and format_prompt_for_provider(
+                    other_text,
+                    provider="kling",
+                    media_type="video",
+                    model_name="kling-3.0",
+                    last_frame_mode=last_frame_mode,
+                )
+                == text
+            ):
+                source = other_text
+            formatted_prompts[name] = format_prompt_for_provider(
+                source,
+                provider="kling",
+                media_type=target.media_type,
+                model_name=model_name,
+                last_frame_mode=last_frame_mode,
+            )
+        prompts = formatted_prompts
+    return {
+        "prompt": dict(sorted(prompts.items())),
+        "params": dict(current_named.get("params", {})),
+    }
 
 
 def build_debug_meta(settings: Settings, current_generation_settings: dict) -> dict[str, Any]:

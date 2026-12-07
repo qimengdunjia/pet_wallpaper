@@ -41,7 +41,10 @@ from .debug_runner import (
     apply_generation_option_update,
     build_debug_meta,
     build_generation_options,
+    build_named_generation_options,
+    other_debug_provider,
     reset_generation_option_state,
+    resolve_named_prompt_pair,
     save_uploaded_debug_image,
     validate_debug_prompt,
     validate_debug_species,
@@ -490,13 +493,20 @@ def create_app(
 
     @app.post("/api/debug/generation-options")
     def get_debug_generation_options(body: GenerationOptionsQuery, authorization: str = Header(default="")):
-        """返回当前选择的壁纸或桌宠默认值，以及独立保存的命名项。"""
+        """返回当前选择的壁纸或桌宠默认值，以及跨分支同步的命名提示词和本分支命名参数。"""
         require_settings_token(authorization)
         saved = db.get_generation_presets(body.provider, body.species).get(body.preset, {})
-        return {
-            **build_generation_options(body, config, default_generation, saved, accessory=body.accessory),
-            "named": db.get_named_generation_options(body.provider, body.species, body.preset),
-        }
+        built = build_generation_options(body, config, default_generation, saved, accessory=body.accessory)
+        other = other_debug_provider(body.provider)
+        named = build_named_generation_options(
+            body,
+            config,
+            saved,
+            db.get_named_generation_options(body.provider, body.species, body.preset),
+            db.get_named_generation_options(other, body.species, body.preset),
+            auto_format_prompt=bool(built["params"].get("auto_format_prompt", True)),
+        )
+        return {**built, "named": named}
 
     @app.post("/api/debug/prompt-format")
     def format_debug_generation_prompt(body: FormatGenerationPromptRequest, authorization: str = Header(default="")):
@@ -506,7 +516,7 @@ def create_app(
 
     @app.put("/api/debug/generation-options")
     def save_debug_generation_option(body: SaveGenerationOptionRequest, authorization: str = Header(default="")):
-        """分别持久化提示词和参数差异项，命名项仅供调试台选用。"""
+        """分别持久化提示词和参数差异项；命名提示词在 ComfyUI 与可灵分支间自动转换格式并双向同步。"""
         require_settings_token(authorization)
         try:
             if body.name is None:
@@ -514,10 +524,20 @@ def create_app(
                     body.provider, body.species, body.preset,
                     lambda saved: apply_generation_option_update(body, config, default_generation, saved),
                 )
+            elif body.prompt is not None:
+                other = other_debug_provider(body.provider)
+                saved_by_provider = {
+                    body.provider: db.get_generation_presets(body.provider, body.species).get(body.preset, {}),
+                    other: db.get_generation_presets(other, body.species).get(body.preset, {}),
+                }
+                pair = resolve_named_prompt_pair(body, body.prompt, config, saved_by_provider)
+                db.save_named_generation_options([
+                    (provider, body.species, body.preset, "prompt", body.name, text)
+                    for provider, text in pair.items()
+                ])
             else:
-                kind = "prompt" if body.prompt is not None else "params"
-                value = body.prompt if kind == "prompt" else body.parameters({**body.params, "prompt": "调试参数"}, active=False)
-                db.save_named_generation_option(body.provider, body.species, body.preset, kind, body.name, value)
+                value = body.parameters({**body.params, "prompt": "调试参数"}, active=False)
+                db.save_named_generation_option(body.provider, body.species, body.preset, "params", body.name, value)
         except ValidationError as exc:
             raise HTTPException(422, exc.errors()[0]["msg"]) from exc
         except (ValueError, ProviderError) as exc:
