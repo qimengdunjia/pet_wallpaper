@@ -712,31 +712,92 @@ def _build_desktop_preset(req: PresetPromptRequest) -> dict[str, Any]:
     }
 
 
-def _multi_wallpaper_video_prompt(prompts: dict[str, dict[str, str]], slot: str, label: str) -> str:
-    """合并 prompts 中猫狗对应 slot 的完整动作与约束，返回用途为 label 的同框视频提示词。"""
-    introduction = (
+_MULTI_WALLPAPER_VIDEO_ANCHOR = (
+    "【视觉风格与多宠锚定】\n"
+    "严格沿用 <Picture 1> 的视觉风格、图像媒介、表面质感、色彩光线、纯色背景与底部纯黑色色块（#000000，边缘全程平直整齐），固定镜头无推拉缩放。\n"
+    "严格一对一保留 <Picture 1> 中每一只宠物的原本物种、数量、从左到右排列顺序、相对体型、各自横向位置、头脸五官、毛色花纹及配饰状态"
+    "（原本佩戴配饰的保持稳固贴合，原本无配饰的不新增），绝不改变任何宠物的物种或外貌，不增减、不互换位置、不穿模。\n"
+    "每只宠物仅露出头颈、少量胸部及搭在黑条上沿的双前爪，绝不露出黑条后方隐藏的躯干、后肢或原图不存在的尾巴。"
+)
+
+
+def _multi_wallpaper_side_video_prompt(side: Literal["left", "right"]) -> str:
+    """构造左右严格对称、不预设物种与数量的多宠侧向交互视频提示词。"""
+    dir_cn = "左" if side == "left" else "右"
+    opp_cn = "右" if side == "left" else "左"
+    return (
         "完全以 <Picture 1> 作为唯一视觉锚点（视频首帧 <Picture 1> 与尾帧 <Picture 2> 均为同一张 <Picture 1>），"
-        f"生成同一段 4 秒的多宠壁纸循环视频，用途为{label}。保留参考图中每只宠物的身份、数量、左右顺序、相对体型和位置，"
-        "固定镜头，保持原有背景、配饰及前景的遮挡关系。所有宠物始终同框，动作互不遮挡，不穿模、不交换位置。\n"
-        "下方猫咪与狗狗的时间线都从 0 秒开始，在同一段 4 秒内并行。每种实际出现的宠物由靠近目标区域的一只执行对应动作，"
-        "该物种未出现则跳过其动作。其余宠物保持首帧中的位置、姿态和配饰，只做自然呼吸、眨眼等轻微待机动作，最后共同复位。"
+        f"生成一段 4 秒的多宠{dir_cn}侧交互壁纸循环动画。\n\n"
+        f"{_MULTI_WALLPAPER_VIDEO_ANCHOR}\n\n"
+        f"【动作过程：总时长 4 秒，同步响应观众视角画面{dir_cn}侧区域】\n"
+        "0.0–0.5秒：同步好奇察觉\n"
+        f"所有宠物同时察觉观众视角的画面{dir_cn}侧三分之一区域，眼神一齐转向画面{dir_cn}侧，"
+        f"头部轻快向{dir_cn}转动约 15°–20°，双耳朝向{dir_cn}侧，神情好奇专注。\n\n"
+        f"0.5–2.2秒：最{dir_cn}侧宠物向{dir_cn}前方明显探头轻嗅，其余{opp_cn}侧同伴原位观望\n"
+        f"- 最{dir_cn}侧那一只宠物（最靠近画面{dir_cn}缘）：双前爪稳稳压在黑条上沿不动，胸肩顺势向{dir_cn}前方前倾，"
+        f"脖颈保持平视高度明显向画面{dir_cn}前方开阔空间伸长探出凑近，鼻尖明确指向画面{dir_cn}前方并双唇闭合、下颌不动地轻柔微探轻嗅，双耳前倾灵动。\n"
+        f"- 位于其{opp_cn}侧的所有其余同伴宠物：严格留在各自原位，双前爪全程稳贴黑条上沿不动、身体不向{dir_cn}侧靠近或碰触同伴，"
+        f"同步将头部与明亮好奇的目光望向画面{dir_cn}前方，双耳轻微微动。\n\n"
+        "2.2–3.2秒：同步平顺收回\n"
+        f"最{dir_cn}侧宠物轻快平稳地收回脖颈与胸肩回原位；画面中所有宠物同步将头部与视线平顺转回正前方。\n\n"
+        "3.2–4.0秒：共同回归待机\n"
+        "所有宠物完全回到 <Picture 1>（首帧 <Picture 1> 与尾帧 <Picture 2>）的正面端正姿态与视线，自然轻眨眼一次，实现无缝循环。\n\n"
+        "【重要约束】\n"
+        f"1. 目标方向以观众视角的画面{dir_cn}侧为准，所有宠物同步启动、同步收回，节奏协调一致。\n"
+        f"2. 仅最{dir_cn}侧那一只宠物向自身{dir_cn}前方开阔空间探头轻嗅；位于其{opp_cn}侧的其余同伴留在原位转头观望，绝不越界靠近或遮挡同伴。\n"
+        "3. 所有宠物双前爪全程稳贴黑条上沿，探头轻嗅时保持平视高度与闭合柔和的嘴部形态，绝不改变任何宠物的原本物种或外貌。\n"
+        "4. 无人物、无参考图以外的动物、无道具光点、无文字水印。无对白、无旁白、无背景音乐。"
     )
-    sections = [introduction]
-    for species in ("cat", "dog"):
-        name = WALLPAPER_SPECIES_NAMES[species]
-        original = prompts[species][slot]
-        # 共用首尾帧与时长声明，物种各自的画面细节、分秒动作和约束按原文保留。
-        _, heading, details = original.partition("\n\n【视觉风格与画面锚定】")
-        section = (heading + details).lstrip() if heading else original
-        section = (
-            section.replace(f"{name}位于画面正中央", f"{name}保持 <Picture 1> 中自己的原有横向位置")
-            .replace("米白色背景", "首帧原有背景")
-            .replace("其他动物", "参考图以外的动物")
-            .replace("画面中央原位", "首帧中自己的原位")
-            .replace("保持居中正对前方", "保持自己的横向位置并正对前方")
+
+
+def _multi_wallpaper_video_prompt(slot: str) -> str:
+    """按 slot 返回物种无关、适配任意数量与站位的多宠同框 4 秒循环视频提示词。"""
+    if slot == "left":
+        return _multi_wallpaper_side_video_prompt("left")
+    if slot == "right":
+        return _multi_wallpaper_side_video_prompt("right")
+    if slot == "center":
+        return (
+            "完全以 <Picture 1> 作为唯一视觉锚点（视频首帧 <Picture 1> 与尾帧 <Picture 2> 均为同一张 <Picture 1>），"
+            "生成一段 4 秒的多宠中央交互壁纸循环动画。\n\n"
+            f"{_MULTI_WALLPAPER_VIDEO_ANCHOR}\n\n"
+            "【动作过程：总时长 4 秒，全员同步响应镜头正前方中央区域】\n"
+            "0.0–0.5秒：同步专注察觉\n"
+            "所有宠物同时聚焦镜头正前方中央区域，头部端正平视，双耳轻快前竖，神情好奇专注。\n\n"
+            "0.5–2.2秒：全员沿各自通道同步平视探头凑近\n"
+            "画面中每只宠物都保持各自原有横向位置与双前爪稳贴黑条上沿，胸肩顺势微微前倾，"
+            "保持原本平视高度、头颈微微昂起并明显朝正前方镜头主动伸长凑近，使每只宠物的脸部与鼻头因近景透视自然略微放大；"
+            "在近景位置双唇稳稳闭合贴合、下颌完全不动，仅鼻尖朝正前方极轻柔地微微轻嗅，伴随双耳轻微微动，彼此始终保持清晰间距、互不碰触或遮挡。\n\n"
+            "2.2–3.2秒：同步平顺收回\n"
+            "所有宠物同步轻快收回脖颈与胸肩，脸部透视大小平顺退回首帧各自原位。\n\n"
+            "3.2–4.0秒：共同回归待机\n"
+            "所有宠物完全回到 <Picture 1>（首帧 <Picture 1> 与尾帧 <Picture 2>）的正面端正姿态、表情与视线，自然轻眨眼一次，实现无缝循环。\n\n"
+            "【重要约束】\n"
+            "1. 所有宠物在各自横向位置上同步向正前方凑近与收回，彼此保持清晰间距、不歪向同伴、互不遮挡穿模。\n"
+            "2. 凑近全程保持原本平视高度以产生自然近景放大感，双前爪稳贴黑条上沿，双唇稳稳闭合贴合、下颌不动，绝不改变任何宠物的原本物种或外貌。\n"
+            "3. 无人物、无参考图以外的动物、无道具光点、无文字水印。无对白、无旁白、无背景音乐。"
         )
-        sections.append(f"【{name}动作与画面要求】\n{section}")
-    return "\n\n".join(sections)
+    return (
+        "完全以 <Picture 1> 作为唯一视觉锚点（视频首帧 <Picture 1> 与尾帧 <Picture 2> 均为同一张 <Picture 1>），"
+        "生成一段 4 秒的多宠待机壁纸循环动画。\n\n"
+        f"{_MULTI_WALLPAPER_VIDEO_ANCHOR}\n\n"
+        "【动作过程：总时长 4 秒，多宠错落灵动待机】\n"
+        "0.0–0.5秒：自然起动\n"
+        "所有宠物保持 <Picture 1> 的初始姿态、各自原有嘴部形态与正面视线，双前爪稳稳搭在黑条上沿，伴随轻柔呼吸与耳朵轻微微动。\n\n"
+        "0.5–1.8秒：错落歪头与灵动神态\n"
+        "每只宠物留在各自原有横向位置、双前爪稳贴黑条上沿，彼此保持清晰间距，以略有错落的自然节奏展现可爱待机神态："
+        "一侧的宠物轻快微微歪头约 10°–12°、双耳灵动微弹，眼神明亮亲切地注视镜头；"
+        "身旁的同伴略微错拍地自然轻眨眼、耳朵轻动并伴随极轻柔的反向微歪头或微微抬颌，神情生动自然而不机械齐动。\n\n"
+        "1.8–3.0秒：柔和互动感与轻眨眼\n"
+        "先前歪头的宠物平稳回正并自然轻眨眼一次，另一侧的宠物轻柔微点一下头或短暂轻瞥身旁同伴后再望回正前方，双耳柔和微动；"
+        "每只宠物的嘴部全程保持与 <Picture 1> 一致的自然柔和状态。\n\n"
+        "3.0–4.0秒：共同回归待机\n"
+        "所有宠物同步平稳回到 <Picture 1>（首帧 <Picture 1> 与尾帧 <Picture 2>）的端正正面姿态、表情与视线，实现无缝循环。\n\n"
+        "【重要约束】\n"
+        "1. 每只宠物全程严格保持 <Picture 1> 中原本的物种与外观，绝不发生跨物种变形或特征混淆。\n"
+        "2. 所有动作严格限制在各自原位内，双前爪稳贴黑条上沿不越界遮挡同伴，不凭空出现原图未见的尾巴、躯干或多余肢体，不夸张张嘴。\n"
+        "3. 无人物、无参考图以外的动物、无道具特效、无文字水印。无对白、无旁白、无背景音乐。"
+    )
 
 
 def build_preset_prompt(
@@ -788,7 +849,7 @@ def build_preset_prompt(
     slot_names = {"idle-video": "待机动画", "left": "左侧交互", "center": "中央交互", "right": "右侧交互"}
     prompt_key = slot_map.get(req.preset, "idle")
     base = (
-        _multi_wallpaper_video_prompt(prompts, prompt_key, slot_names[req.preset])
+        _multi_wallpaper_video_prompt(prompt_key)
         if req.species == "multi" else prompts[req.species][prompt_key]
     )
     source_prompt = styled_video_prompt(base) if req.include_decoration_constraint else base

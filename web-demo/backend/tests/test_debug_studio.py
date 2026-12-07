@@ -182,24 +182,21 @@ def test_multi_wallpaper_debug_options_and_history(tmp_path: Path, monkeypatch, 
                     assert ("@image_1" if model == "kling-4.0" else "<<<image_1>>>") in submitted_prompt
 
         actions = {
-            "idle-video": ("轻舔右前爪", "抬头短促张嘴"),
-            "left": ("向左侧快速伸爪", "左前方轻嗅"),
-            "center": ("肉垫轻触中央", "正前方近距离轻嗅"),
-            "right": ("向右侧快速伸爪", "右前方轻嗅"),
+            "idle-video": ("错落歪头与灵动神态", "绝不发生跨物种变形"),
+            "left": ("最左侧宠物向左前方明显探头轻嗅", "位于其右侧的所有其余同伴宠物"),
+            "center": ("全员沿各自通道同步平视探头凑近", "近景透视自然略微放大"),
+            "right": ("最右侧宠物向右前方明显探头轻嗅", "位于其左侧的所有其余同伴宠物"),
         }
-        for preset, (cat_action, dog_action) in actions.items():
+        for preset, (action_phrase, guard_phrase) in actions.items():
             response = client.post(route, headers=headers, json={**group, "media_type": "video", "preset": preset})
             assert response.status_code == 200
             options = response.json()
             prompt = options["prompt"]
             start, end = ("<Picture 1>", "<Picture 2>") if provider == "comfyui" else ("@start", "@end")
-            assert cat_action in prompt and dog_action in prompt
+            assert action_phrase in prompt and guard_phrase in prompt
             assert start in prompt and end in prompt
-            slot = "idle" if preset == "idle-video" else preset
-            for species in ("cat", "dog"):
-                phases = DEFAULT_PROMPTS[species][slot].split("【动作过程：总时长 4 秒】\n")[1].split("【重要约束】")[0]
-                for line in phases.strip().splitlines():
-                    assert line.replace("画面中央原位", "首帧中自己的原位") in options["source_prompt"]
+            # 多宠视频提示词保持物种无关，不引入诱发跨物种变形的特定物种词。
+            assert "猫咪" not in options["source_prompt"] and "狗狗" not in options["source_prompt"]
             if provider == "comfyui":
                 params = ComfyUIVideoParams(**{**options["params"], "prompt": prompt, "seed": 49})
                 workflow = params.build_workflow("group.png", "test")
@@ -212,7 +209,7 @@ def test_multi_wallpaper_debug_options_and_history(tmp_path: Path, monkeypatch, 
                             "prompt": options["source_prompt"],
                         })
                         submitted_prompt = params.final_prompt()
-                        assert cat_action in submitted_prompt and dog_action in submitted_prompt
+                        assert action_phrase in submitted_prompt and guard_phrase in submitted_prompt
                         if end_mode == "none":
                             assert "@end" not in submitted_prompt and "尾帧参考图" not in submitted_prompt
 
