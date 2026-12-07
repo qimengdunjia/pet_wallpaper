@@ -50,6 +50,7 @@ from .decoration import (
 )
 from .generation_settings import CAT_IDLE_VIDEO_DURATION, default_wallpaper_video_duration
 from .media import AssetValidationError, inspect_image, inspect_video
+from .prompt_templates import load_prompt_templates
 from .providers import (
     KLING_IMAGE_4_REFS,
     KLING_IMAGE_REFS,
@@ -88,162 +89,11 @@ DESKTOP_DRAG_VIDEO_DURATION = 3
 DESKTOP_SPECIES_NAMES = {"cat": "猫咪", "dog": "狗狗", "bird": "鸟"}
 WALLPAPER_SPECIES_NAMES = {"cat": "猫咪", "dog": "狗狗", "multi": "多宠"}
 DESKTOP_CHROMA = {"cat": "00FF00", "dog": "00FF00", "bird": "0000FF"}  # 蓝幕保留鹦鹉的绿色羽毛
-DESKTOP_SUBJECT_DETAILS = {
-    "cat": (
-        "品种体型特征、头脸比例、五官样式、眼睛形态大小与虹膜配色、鼻头颜色与嘴部轮廓、"
-        "耳朵形状大小、毛发长度与质感、配色分布、脸部与身体的不对称斑块及花纹图案"
-    ),
-    "dog": (
-        "品种体型特征、头脸比例、吻部长度、五官样式、眼睛形态大小与配色、鼻头颜色与嘴部形态、"
-        "耳朵形状大小与垂立状态、毛发卷曲度与长度质感、配色分布及花纹图案"
-    ),
-    "bird": (
-        "品种体型特征、头身比例、冠羽形态、鸟喙形状与配色、眼睛形态大小与眼周花纹、"
-        "颊斑位置与颜色、羽毛质感与羽色分布层次、翅尾花纹及爪部特征"
-    ),
-}
-DESKTOP_EXPRESSIONS = {
-    "cat": (
-        "保持 {ref} 原有的头顶轮廓、耳朵形态与毛色花纹、眼距、脸颊毛发走向与面部结构完全不变，"
-        "嘴巴自然闭合，保持 {ref} 原有的自然放松神态；双眼自然睁开，完全沿用 {ref} 的眼睛造型、大小、虹膜配色与表现方式。"
-    ),
-    "dog": (
-        "保持 {ref} 原有的头顶轮廓、耳朵形态与毛色细节、眼距、吻部比例与脸颊毛发走向完全不变，"
-        "保持 {ref} 原有的面部结构、嘴部形态与自然亲切的神态；双眼自然睁开，完全沿用 {ref} 的眼睛造型、大小、配色与表现方式。"
-    ),
-    "bird": (
-        "保持 {ref} 原有的头顶轮廓、冠羽形态、眼周与颊部花纹、鸟喙造型颜色与面部结构完全不变，"
-        "保持 {ref} 原有的自然灵动神态；双眼自然睁开，完全沿用 {ref} 的眼睛造型、大小、配色与表现方式。"
-    ),
-}
-DESKTOP_IDLE_POSES = {
-    "cat": (
-        "猫咪自然端正坐稳，双前腿自然并立支撑、前爪与后脚掌稳稳落在同一水平面上，"
-        "头部、颈部、躯干、四肢与尾巴（自然收在身侧或身后）完整入画。"
-        "若 {ref} 原为半身照、特写、俯拍、侧身或躺姿，必须按 {ref} 原有的品种体型、毛色花纹与视觉风格自然补全全身躯干、四肢与脚掌，"
-        "绝不沿用原图的局部裁切或躺卧构图。"
-    ),
-    "dog": (
-        "狗狗自然端正坐稳，双前腿自然并立支撑、前爪与后脚掌稳稳落在同一水平面上，"
-        "头部、颈部、躯干、四肢与尾巴（自然收在身侧或身后）完整入画。"
-        "若 {ref} 原为半身照、特写、俯拍、侧身或躺姿，必须按 {ref} 原有的品种体型、毛色花纹与视觉风格自然补全全身躯干、四肢与脚掌，"
-        "绝不沿用原图的局部裁切或躺卧构图。"
-    ),
-    "bird": (
-        "双翅自然收拢贴在身侧，双脚自然并立站稳在同一水平面上，"
-        "头冠、身体、收拢的双翅、双爪与尾羽完整入画。"
-        "若 {ref} 原为半身照、特写或侧身姿态，必须按 {ref} 原有的品种体型、羽色花纹与视觉风格自然补全全身轮廓与双脚，"
-        "绝不沿用原图的局部裁切或侧身构图。"
-    ),
-}
-DESKTOP_DRAG_POSES = {
-    "cat": (
-        "猫咪已被轻柔垂直提起，全身纵向舒展并完全身体悬空离地、正面朝向镜头，头部端正、不侧身不歪头；"
-        "两只前肘贴近胸侧，前爪抬至胸前微曲悬空、一高一低略微错落，呈正在空中轻轻交替划动的瞬间；"
-        "两条后腿在身下自然伸直垂悬离地、左右微弯略微错落，似在轻轻交替蹬动；"
-        "尾巴从双腿之间自然垂落并向一侧轻柔弯摆出弧度；"
-        "整个胸腹、下腹与后腿内侧均覆满与 {ref} 一致的浓密蓬松毛发，外观柔软干净可爱。"
-    ),
-    "dog": (
-        "狗狗已被轻柔垂直提起，全身纵向舒展并完全身体悬空离地、正面朝向镜头，头部端正、不侧身不歪头；"
-        "两只前腿抬至胸前自然微曲悬空、一高一低略微错落，呈正在空中轻轻交替划水的瞬间；"
-        "两条后腿在身下自然伸直垂悬离地、左右微弯略微错落，似在轻轻交替蹬动；"
-        "双腿之间自然垂落一条尾巴并向一侧轻柔弯摆出弧度；"
-        "整个胸腹、下腹与后腿内侧均覆满与 {ref} 一致的浓密蓬松毛发，外观柔软干净可爱。"
-    ),
-    "bird": (
-        "鸟已在空中正面悬停，身体端正竖直、头颈端正平视，不侧身不斜飞；"
-        "双翼从身侧对称向斜上方轻快抬起并略微弯曲，呈正在空中持续扇翅的动态瞬间，"
-        "翼尖完整可见且与画面左右边缘留有充裕留白；"
-        "尾羽在身下自然微展，双爪收在腹部下方；"
-        "双翼内外侧与胸腹羽毛自然延续 {ref} 原有的羽色分布与羽毛质感。"
-    ),
-}
-# 桌宠动作按 (标签, 物种 -> (画面约束, 动作过程)) 维护，ComfyUI 与可灵共用同一份动作源模板。
-DESKTOP_MOVES: dict[str, tuple[str, dict[str, tuple[str, str]]]] = {
-    "desktop-idle-video": ("待机动作", {
-        "cat": (
-            "宠物始终完整入画，无道具、文字、水印或外部手部入镜。",
-            "从待机自然起动：猫咪保持坐姿，轻轻呼吸，自然眨眼一两次，耳朵偶尔微动。动作结束时回到首帧对应的原位与待机姿态。",
-        ),
-        "dog": (
-            "宠物始终完整入画，无道具、文字、水印或外部手部入镜。",
-            "从待机自然起动：狗狗保持坐姿，轻轻呼吸，自然眨眼一两次，耳朵和尾巴偶尔微动。动作结束时回到首帧对应的原位与待机姿态。",
-        ),
-        "bird": (
-            "宠物始终完整入画，无道具、文字、水印或外部手部入镜。",
-            "从待机自然起动：鸟保持站姿，轻轻呼吸，自然眨眼一两次，头部轻微活动后重新朝向镜头。动作结束时回到首帧对应的原位与待机姿态。",
-        ),
-    }),
-    "desktop-music": ("音乐播放", {
-        "cat": (
-            "猫咪始终完整入画且肢体结构自然清晰，无任何道具、文字、水印或外部手部入镜。",
-            "【动作过程：总时长 4 秒】\n"
-            "0.0–0.5秒：猫咪从 <Picture 1> 的坐姿放松下来，双眼轻柔闭合呈惬意陶醉神情，头部微微舒展准备随节奏律动。\n"
-            "0.5–3.3秒：猫咪闭着眼睛，头部与肩颈跟随均匀柔和的节拍连贯地向左、向右自然轻摆两轮，摆动时伴随轻微歪头与身体微倾，双耳随头部晃动自然微颤，尾巴同步缓慢轻摇，四爪始终稳稳着地。\n"
-            "3.3–4.0秒：摆动幅度逐渐平缓回正，猫咪自然睁开双眼，回到与 <Picture 2> 一致的正面待机坐姿，实现无缝循环。",
-        ),
-        "dog": (
-            "狗狗始终完整入画且肢体结构自然清晰，无任何道具、文字、水印或外部手部入镜。",
-            "【动作过程：总时长 4 秒】\n"
-            "0.0–0.5秒：狗狗从 <Picture 1> 的坐姿放松下来，眉眼弯弯地轻柔闭上双眼，保持开心柔和的微笑神情。\n"
-            "0.5–3.3秒：狗狗闭眼跟随均匀轻快的节拍，头部配合轻快微点与左右轻歪，连贯地左右摇摆两轮，双耳随头部节律自然弹动跟摆，肩背随节奏柔和微晃，四爪始终稳稳着地。\n"
-            "3.3–4.0秒：律动逐渐平缓回正，狗狗自然睁开双眼，恢复到与 <Picture 2> 一致的正面待机坐姿，实现无缝循环。",
-        ),
-        "bird": (
-            "鸟始终完整入画且羽毛轮廓自然清晰，无任何道具、文字、水印或外部手部入镜。",
-            "【动作过程：总时长 4 秒】\n"
-            "0.0–0.5秒：鸟从 <Picture 1> 的站姿轻快启动，眼神明亮灵动，轻眨眼一次并微微昂头。\n"
-            "0.5–3.3秒：鸟双脚稳稳抓地，顺着均匀明快的节拍有韵律地轻点头并配合腿部微屈，带动圆润身体左右轻摆加轻快上下律动，冠羽随节拍柔和弹动，收拢的翅膀贴在身侧轻微起伏，表现出小鸟听音乐的欢快节律感。\n"
-            "3.3–4.0秒：律动自然收缓，头部与身体平稳回正，回到与 <Picture 2> 一致的正面待机站姿，实现无缝循环。",
-        ),
-    }),
-    "desktop-click": ("点击宠物", {
-        "cat": (
-            "猫咪始终完整入画且头顶与画面上沿保留明显绿幕余量、双耳不触碰顶边，绝不出现任何棍棒、线绳、玩具、道具、文字、水印或外部手部入镜。",
-            "【动作过程：总时长 4 秒】\n"
-            "0.0–0.7秒：猫咪从 <Picture 1> 的坐姿灵动起动，双耳前竖、眼神明亮好奇地望向前上方，后肢稳稳坐定，上半身适度直立抬起（头部高度略升但始终留出充足顶部留白），两只前爪离地曲举在胸前。\n"
-            "0.7–2.7秒：猫咪保持后肢坐稳在原位，两只前爪在胸前至脸颊高度的空中轻快交替挥扑两三次，爪腕柔软有弹性、肉垫微露，头部与明亮视线随挥爪轻快微晃，神态活泼俏皮，动作全由猫咪自身完成。\n"
-            "2.7–4.0秒：猫咪结束玩耍，两只前爪顺势轻柔落回地面原位，上身平稳俯回坐姿，恢复与 <Picture 2> 完全一致的正面待机状态。",
-        ),
-        "dog": (
-            "狗狗全身连同四只脚掌始终完整留在画面内部且脚底下方留有清晰绿幕余量，不裁切四肢或头顶，无任何道具、文字、水印或外部手部入镜。",
-            "【动作过程：总时长 4 秒】\n"
-            "0.0–0.8秒：狗狗从 <Picture 1> 的坐姿欣喜起动，在原位轻快站起身，胸肩微微前倾、头部轻快向前探近镜头一点，四只脚掌稳稳落在画面内不触底边，神情兴奋亲昵。\n"
-            "0.8–2.8秒：狗狗保持原位站立微前倾的亲近姿态，双耳灵动上下弹动微扬，头部轻快小幅左右微歪、眼神明亮带笑，与身体毛色一致的尾巴从臀部后下方低位自然露出并欢快左右摇摆，展现小狗热情讨喜的互动感。\n"
-            "2.8–4.0秒：狗狗身体平稳收正，臀部顺滑落回原位重新坐好，尾巴收缓，恢复与 <Picture 2> 完全一致的正面待机坐姿。",
-        ),
-        "bird": (
-            "鸟始终完整入画且羽毛轮廓自然清晰，无任何道具、文字、水印或外部手部入镜。",
-            "【动作过程：总时长 4 秒】\n"
-            "0.0–0.8秒：鸟从 <Picture 1> 的站姿好奇起动，双脚稳稳站定，身体顺势微微前倾，脖颈轻巧向前探出靠近镜头，冠羽轻竖、眼神灵动专注。\n"
-            "0.8–2.6秒：鸟保持前探姿态并略微俏皮歪头看向镜头，鸟喙轻巧小幅度短促张合两次呈清脆欢快的鸣叫状（嘴部自然微张不夸张大张），喉部伴随细微微动，双翅贴着身侧微微松动轻耸，神态活泼机灵。\n"
-            "2.6–4.0秒：鸟收拢翅膀并平稳收回脖颈，头部回正，身体重新挺直站稳，回到与 <Picture 2> 完全一致的正面待机站姿。",
-        ),
-    }),
-    "desktop-drag": ("拖动宠物", {
-        "cat": (
-            "猫咪始终正面朝向镜头、完整入画且四周保留清晰绿幕余量，不侧身不转身，四肢与尾巴轮廓清晰独立、无粘连或多余肢体，无任何道具、文字、水印或外部手部入镜。",
-            "【动作过程：总时长 3 秒，全程正面连续循环】\n"
-            "0.0–1.0秒：从 <Picture 1> 的正面悬空姿态直接连贯动作、无停顿——两只前肘贴近胸侧，胸前较高的一只前爪顺势向下轻划、另一只前爪同步曲起上抬，身下垂悬的两条后腿柔软交替轻蹬，双腿间垂落的尾巴顺势向另一侧柔和摆动，垂直悬空的躯干随动作极柔和微晃，头部始终端正正对镜头。\n"
-            "1.0–2.0秒：保持同等均匀轻快的节奏持续连贯运动，两只前爪在胸前柔软交替划动，自然垂悬的两条后腿同步交替轻蹬微摆，双腿间的尾巴顺着躯干轻微的钟摆微晃流畅左右往复摆动，猫咪全程正面朝向镜头，双耳轻动并自然眨眼一次。\n"
-            "2.0–3.0秒：保持同等速度与幅度继续交替划爪、轻蹬与摆尾，不减速、不停顿，顺势连贯回到与 <Picture 2> 一致的正面悬空姿势与动作相位，确保首尾无缝衔接、循环播放始终流畅在动。",
-        ),
-        "dog": (
-            "狗狗始终正面朝向镜头、全身完整入画且四周留有清晰绿幕余量，不侧身不转身，只有一条与身体毛色一致且垂在双腿间的尾巴，无多余肢体、无道具、文字、水印或外部手部入镜。",
-            "【动作过程：总时长 3 秒，全程正面连续循环】\n"
-            "0.0–1.0秒：从 <Picture 1> 的正面悬空姿态直接连贯动作、无停顿——胸前较高的一只前爪顺势向下轻划、另一只前爪同步弯曲抬起，像小狗空中划水般流畅交替，身下垂悬的两条后腿柔软交替轻蹬，双腿间垂落的尾巴顺势向另一侧欢快轻摆，垂直悬空的躯干伴随温和微晃，头部始终端正居中正对镜头。\n"
-            "1.0–2.0秒：保持同等均匀轻快的节奏持续连贯运动，两只前爪在胸前持续交替空中划水，自然垂悬的两条后腿同步交替轻蹬微摆，双腿间的尾巴流畅左右往复摇摆，双耳随轻微晃动柔顺弹动，神情乖巧开心并自然眨眼一次。\n"
-            "2.0–3.0秒：保持同等速度与幅度继续交替划水、轻蹬与摇尾，不减速、不停顿，顺势连贯回到与 <Picture 2> 一致的正面悬空姿势与动作相位，确保首尾无缝衔接、循环播放始终流畅在动。",
-        ),
-        "bird": (
-            "鸟始终正面朝向镜头，全身连同两侧翼尖完整留在画面内部并保留清晰左右蓝幕余量，不侧身不斜飞，翼尖不触碰或超出画面边缘，无任何道具、文字、水印或外部手部入镜。",
-            "【动作过程：总时长 3 秒，全程正面连续循环】\n"
-            "0.0–0.8秒：从 <Picture 1> 双翼斜上扬的正面悬停姿态直接连贯发力、无停顿，双翼顺畅向斜下方收拢扇风并带动圆润身体轻微上浮，随后翼腕微折柔韧抬回斜上方，完成第一轮振翅。\n"
-            "0.8–2.2秒：保持同等均匀明快的悬停振翅频率持续不断，鸟始终正面竖直悬停在原位，双翼连贯有节奏地对称上下循环扇动两轮：下扑时顺畅向斜下方扇风、上抬时翼腕微折向斜上方轻扬，羽毛柔韧自然且翼尖始终留在画面左右蓝幕余量内；圆润身体与尾羽随每次扇翅轻微上下弹动起伏，头部平稳正视前方，双爪始终收拢在腹部下方。\n"
-            "2.2–3.0秒：保持同等振翅频率与力度继续完成最后一轮下扑与回抬，不放慢、不平展停顿，顺势连贯回到与 <Picture 2> 一致的双翼斜上扬正面悬停姿势，确保首尾无缝衔接、循环播放始终持续振翅。",
-        ),
-    }),
+DESKTOP_VIDEO_LABELS = {
+    "desktop-idle-video": "待机动作",
+    "desktop-music": "音乐播放",
+    "desktop-click": "点击宠物",
+    "desktop-drag": "拖动宠物",
 }
 
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
@@ -473,7 +323,7 @@ class GenerationOptionsQuery(GenerationOptionsTarget):
 
 
 class ResetGenerationOptionRequest(GenerationOptionsQuery):
-    """按提示词或参数单独重置已保存的默认设置，恢复代码内置默认。"""
+    """按提示词或参数单独重置已保存的默认设置，恢复默认。"""
 
     kind: Literal["prompt", "params"]
 
@@ -569,8 +419,10 @@ def generation_parameter_model(target: GenerationOptionsTarget):
     return KlingImageParams if target.media_type == "image" else KlingVideoParams
 
 
-def validate_active_generation_prompt(target: GenerationOptionsTarget, values: dict) -> None:
-    """按 target 和 values 校验实际生成提示词，壁纸另校验加入装扮约束后的文本。"""
+def validate_active_generation_prompt(
+    target: GenerationOptionsTarget, values: dict, *, templates: dict[str, dict[str, str]] | None = None,
+) -> None:
+    """校验 target 和 values 对应的实际提示词，壁纸另校验 templates 加入的装扮约束。"""
     values = dict(values)
     if values.get("seed") is None:
         values.pop("seed", None)
@@ -582,118 +434,35 @@ def validate_active_generation_prompt(target: GenerationOptionsTarget, values: d
         refs = KLING_IMAGE_4_REFS if params.model_name == "kling-4.0" else KLING_IMAGE_REFS
         for color in BACKGROUNDS:
             for accessory in ACCESSORY_NAMES:
-                styled = render_saved_idle_prompt(params.prompt, color, accessory, image_refs=refs, apply_decoration=True)
+                styled = render_saved_idle_prompt(
+                    params.prompt, color, accessory, image_refs=refs, apply_decoration=True, templates=templates,
+                )
                 validate_debug_prompt(params.model_copy(update={"prompt": styled}),
                                       has_secondary=accessory != "none", run_id="default")
     elif isinstance(params, KlingVideoParams):
-        validate_debug_prompt(params.model_copy(update={"prompt": styled_video_prompt(params.prompt)}),
-                              has_secondary=False, run_id="default")
+        styled = styled_video_prompt(params.prompt, templates=templates)
+        validate_debug_prompt(params.model_copy(update={"prompt": styled}), has_secondary=False, run_id="default")
 
 
-def _build_desktop_image_prompt(species: str, drag_pose: bool, reference: str) -> str:
-    """参照壁纸待机图的高保真结构，构造桌宠 1:1 待机图与拖动姿势图提示词。"""
-    name = DESKTOP_SPECIES_NAMES[species]
-    color = "蓝" if species == "bird" else "绿"
-    chroma = DESKTOP_CHROMA[species]
-    chroma_spec = (
-        f"纯正高饱和数字纯蓝（#{chroma}，RGB(0, 0, 255)，不含绿色成分、绝不偏青蓝或宝蓝）"
-        if species == "bird"
-        else f"纯正高饱和数字纯绿（#{chroma}，RGB(0, 255, 0)）"
-    )
-    details = DESKTOP_SUBJECT_DETAILS[species]
-    expression = DESKTOP_EXPRESSIONS[species].format(ref=reference)
-    align_point = "鸟喙" if species == "bird" else "鼻尖"
-    edge_parts = "冠羽、双翼、双爪或尾羽" if species == "bird" else "头部、耳朵、四肢或尾巴"
-    coat_word = "羽色" if species == "bird" else "毛色"
-
-    if drag_pose:
-        action_summary = (
-            "将鸟重绘为正面展翼悬停在空中的飞行姿态"
-            if species == "bird"
-            else f"将{name}重绘为被垂直提起、全身纵向舒展悬空的动态姿势（前爪抬至胸前微曲悬空，双后腿自然向下垂悬离地）"
-        )
-        header = (
-            f"{reference} 为宠物参考图。生成一张 1:1 正方形的全身完整画面，严格遵循以下分工："
-            f"{action_summary}；"
-            f"{name}的头脸外貌、{coat_word}花纹与视觉风格完全保持与 {reference} 一致不变；"
-            f"背景为均匀的{chroma_spec}；{name}不佩戴任何装饰物。"
-        )
-        subject_section = (
-            f"主体严格还原（外貌与画风保持 {reference} 不变，身体姿态按下方悬空动作全新重绘）："
-            f"{reference} 中的{name}作为唯一动物主体，其头脸外观与视觉风格必须与 {reference} 一模一样，"
-            f"完全保留 {reference} 的视觉风格、图像媒介、表面质感、抽象程度、色彩体系，"
-            f"以及{name}的{details}与细节精细度，不做任何风格改动；"
-            f"不要给{name}穿衣或佩戴任何饰品，不擅自添加 {reference} 中不存在的纹理、花纹、斑点或额外特征。"
-        )
-        pose_desc = DESKTOP_DRAG_POSES[species].format(ref=reference)
-        pose_section = (
-            f"构图与姿态：全新 1:1 方形全身构图，严格正面平视，{name}居中且胸腹正对镜头，"
-            f"{align_point}、双眼中心与画面竖直中轴线对齐。{pose_desc}"
-            f"主体整体缩放至仅占画面高度的 60%–65%，头顶上方与脚底下方各留出约 15%–20% 的宽裕纯{color}色幕留白，"
-            f"身体左右两侧同样留有充裕留白，不贴边、不裁切{edge_parts}。{expression}"
-        )
-    else:
-        header = (
-            f"{reference} 为宠物参考图。生成一张 1:1 正方形的全身完整画面，严格遵循以下分工："
-            f"背景为均匀的{chroma_spec}；"
-            f"{name}的外貌特征与视觉风格保持与 {reference} 一致不变；"
-            f"{name}不佩戴任何装饰物。"
-        )
-        subject_section = (
-            f"主体严格还原（外貌与风格保持 {reference} 不变）：{reference} 中的{name}作为唯一动物主体，"
-            f"其外观与视觉风格必须与 {reference} 一模一样，完全保留 {reference} 的视觉风格、图像媒介、表面质感、"
-            f"抽象程度、边缘轮廓特征、色彩体系，以及{name}的{details}与细节精细度，不做任何风格改动；"
-            f"不要给{name}穿衣或佩戴任何饰品，不擅自添加 {reference} 中不存在的纹理、花纹、斑点或额外特征。"
-        )
-        pose_desc = DESKTOP_IDLE_POSES[species].format(ref=reference)
-        pose_section = (
-            f"构图与姿态：全新 1:1 方形全身构图，正面平视镜头，{name}位于画面正中央，头部端正，不歪头、不侧身；"
-            f"{align_point}、双眼中心与画面竖直中轴线对齐。{pose_desc}"
-            f"主体整体约占画面高度的 62%–68%，头顶上方、脚底下方及身体左右两侧均留出明显且充裕的纯{color}色幕留白，"
-            f"不贴边、不裁切{edge_parts}。{expression}"
-        )
-
-    scene_section = (
-        f"场景背景与抠像要求：背景重新渲染为如数字纯色填充般绝对平滑、均匀、零噪点、零纹理笔触的{chroma_spec}，"
-        f"铺满主体四周的全部区域，无渐变、无阴影、无地面投影、无反光。"
-        f"{name}本体以及整体明暗光线必须 100% 沿用 {reference} 原有的视觉风格、清晰度、材质纹理、轮廓特征与色彩饱和度来呈现，"
-        f"主体边缘干净利落、无{color}光溢色或半透明杂边，眼睛虹膜颜色与{coat_word}完全忠于 {reference}，绝不沾染纯{color}色幕反光或改变原有画风。"
-    )
-    cleanup = (
-        f"去除 {reference} 原有的背景、贴纸、文字水印与多余装饰物（包括原有项圈、铃铛、胸背带、牵引绳或衣物）。"
-        f"画面中只有这一只{name}，无手部、无其他道具、无其他动物、无人物、无文字、无水印。"
-    )
-    return "\n\n".join([header, subject_section, pose_section, scene_section, cleanup])
-
-
-def _build_desktop_preset(req: PresetPromptRequest) -> dict[str, Any]:
+def _build_desktop_preset(req: PresetPromptRequest, templates: dict[str, str]) -> dict[str, Any]:
     """按请求的物种和动作返回方形色幕预设，以及供应商对应的参考帧参数。"""
     name = DESKTOP_SPECIES_NAMES[req.species]
-    color = "蓝" if req.species == "bird" else "绿"
-    background = f"背景始终为均匀的纯{color} #{DESKTOP_CHROMA[req.species]}，主体四周保留抠像留白，无渐变、地面投影或{color}光溢色。"
+    source_prompt = templates[req.preset]
     if req.preset in DESKTOP_IMAGE_PRESETS:
         refs = KLING_IMAGE_4_REFS if req.model_name == "kling-4.0" else KLING_IMAGE_REFS
         reference = refs[0] if req.provider == "kling" else "<Picture 1>"
         drag_pose = req.preset == "desktop-drag-pose"
         image_label = "拖动姿势图" if drag_pose else "待机图"
         return {
-            "prompt": _build_desktop_image_prompt(req.species, drag_pose, reference),
+            "prompt": source_prompt.format(image_ref=reference),
             "recommended_params": {"width": 1024, "height": 1024} if req.provider == "comfyui" else {"aspect_ratio": "1:1"},
             "secondary_source": None,
             "preset_label": f"桌宠 · {image_label} · {name}",
         }
 
-    label, moves = DESKTOP_MOVES[req.preset]
+    label = DESKTOP_VIDEO_LABELS[req.preset]
     dragging = req.preset == "desktop-drag"
     duration = DESKTOP_DRAG_VIDEO_DURATION if dragging else DESKTOP_VIDEO_DURATION
-    anchor = "拖动姿势图" if dragging else "待机图"
-    appearance = "羽色质感" if req.species == "bird" else "配色、毛发质感"
-    framing, motion = moves[req.species]
-    source_prompt = (
-        f"首帧 <Picture 1> 与尾帧 <Picture 2> 使用同一张{anchor}。严格沿用{name}的外观、比例、{appearance}与拍摄视角。"
-        f"{background}固定相机，{framing}\n"
-        f"{motion}\n无背景音乐、无对话、无字幕。"
-    )
     prompt = source_prompt
     if req.provider == "kling":
         prompt = normalize_kling_video_prompt(
@@ -717,101 +486,16 @@ def _build_desktop_preset(req: PresetPromptRequest) -> dict[str, Any]:
     }
 
 
-_MULTI_WALLPAPER_VIDEO_ANCHOR = (
-    "【视觉风格与多宠锚定】\n"
-    "严格沿用 <Picture 1> 的视觉风格、图像媒介、表面质感、色彩光线、纯色背景与底部纯黑色色块（#000000，边缘全程平直整齐），固定镜头无推拉缩放。\n"
-    "严格一对一保留 <Picture 1> 中每一只宠物的原本物种、数量、从左到右排列顺序、相对体型、各自横向位置、头脸五官、毛色花纹及配饰状态"
-    "（原本佩戴配饰的保持稳固贴合，原本无配饰的不新增），绝不改变任何宠物的物种或外貌，不增减、不互换位置、不穿模。\n"
-    "每只宠物仅露出头颈、少量胸部及搭在黑条上沿的双前爪，绝不露出黑条后方隐藏的躯干、后肢或原图不存在的尾巴。"
-)
-
-
-def _multi_wallpaper_side_video_prompt(side: Literal["left", "right"]) -> str:
-    """构造左右严格对称、不预设物种与数量的多宠侧向交互视频提示词。"""
-    dir_cn = "左" if side == "left" else "右"
-    opp_cn = "右" if side == "left" else "左"
-    return (
-        "完全以 <Picture 1> 作为唯一视觉锚点（视频首帧 <Picture 1> 与尾帧 <Picture 2> 均为同一张 <Picture 1>），"
-        f"生成一段 4 秒的多宠{dir_cn}侧交互壁纸循环动画。\n\n"
-        f"{_MULTI_WALLPAPER_VIDEO_ANCHOR}\n\n"
-        f"【动作过程：总时长 4 秒，同步响应观众视角画面{dir_cn}侧区域】\n"
-        "0.0–0.5秒：同步好奇察觉\n"
-        f"所有宠物同时察觉观众视角的画面{dir_cn}侧三分之一区域，眼神一齐转向画面{dir_cn}侧，"
-        f"头部轻快向{dir_cn}转动约 15°–20°，双耳朝向{dir_cn}侧，神情好奇专注。\n\n"
-        f"0.5–2.2秒：最{dir_cn}侧宠物向{dir_cn}前方明显探头轻嗅，其余{opp_cn}侧同伴原位观望\n"
-        f"- 最{dir_cn}侧那一只宠物（最靠近画面{dir_cn}缘）：双前爪稳稳压在黑条上沿不动，胸肩顺势向{dir_cn}前方前倾，"
-        f"脖颈保持平视高度明显向画面{dir_cn}前方开阔空间伸长探出凑近，鼻尖明确指向画面{dir_cn}前方并双唇闭合、下颌不动地轻柔微探轻嗅，双耳前倾灵动。\n"
-        f"- 位于其{opp_cn}侧的所有其余同伴宠物：严格留在各自原位，双前爪全程稳贴黑条上沿不动、身体不向{dir_cn}侧靠近或碰触同伴，"
-        f"同步将头部与明亮好奇的目光望向画面{dir_cn}前方，双耳轻微微动。\n\n"
-        "2.2–3.2秒：同步平顺收回\n"
-        f"最{dir_cn}侧宠物轻快平稳地收回脖颈与胸肩回原位；画面中所有宠物同步将头部与视线平顺转回正前方。\n\n"
-        "3.2–4.0秒：共同回归待机\n"
-        "所有宠物完全回到 <Picture 1>（首帧 <Picture 1> 与尾帧 <Picture 2>）的正面端正姿态与视线，自然轻眨眼一次，实现无缝循环。\n\n"
-        "【重要约束】\n"
-        f"1. 目标方向以观众视角的画面{dir_cn}侧为准，所有宠物同步启动、同步收回，节奏协调一致。\n"
-        f"2. 仅最{dir_cn}侧那一只宠物向自身{dir_cn}前方开阔空间探头轻嗅；位于其{opp_cn}侧的其余同伴留在原位转头观望，绝不越界靠近或遮挡同伴。\n"
-        "3. 所有宠物双前爪全程稳贴黑条上沿，探头轻嗅时保持平视高度与闭合柔和的嘴部形态，绝不改变任何宠物的原本物种或外貌。\n"
-        "4. 无人物、无参考图以外的动物、无道具光点、无文字水印。无对白、无旁白、无背景音乐。"
-    )
-
-
-def _multi_wallpaper_video_prompt(slot: str) -> str:
-    """按 slot 返回物种无关、适配任意数量与站位的多宠同框 4 秒循环视频提示词。"""
-    if slot == "left":
-        return _multi_wallpaper_side_video_prompt("left")
-    if slot == "right":
-        return _multi_wallpaper_side_video_prompt("right")
-    if slot == "center":
-        return (
-            "完全以 <Picture 1> 作为唯一视觉锚点（视频首帧 <Picture 1> 与尾帧 <Picture 2> 均为同一张 <Picture 1>），"
-            "生成一段 4 秒的多宠中央交互壁纸循环动画。\n\n"
-            f"{_MULTI_WALLPAPER_VIDEO_ANCHOR}\n\n"
-            "【动作过程：总时长 4 秒，全员同步响应镜头正前方中央区域】\n"
-            "0.0–0.5秒：同步专注察觉\n"
-            "所有宠物同时聚焦镜头正前方中央区域，头部端正平视，双耳轻快前竖，神情好奇专注。\n\n"
-            "0.5–2.2秒：全员沿各自通道同步平视探头凑近\n"
-            "画面中每只宠物都保持各自原有横向位置与双前爪稳贴黑条上沿，胸肩顺势微微前倾，"
-            "保持原本平视高度、头颈微微昂起并明显朝正前方镜头主动伸长凑近，使每只宠物的脸部与鼻头因近景透视自然略微放大；"
-            "在近景位置双唇稳稳闭合贴合、下颌完全不动，仅鼻尖朝正前方极轻柔地微微轻嗅，伴随双耳轻微微动，彼此始终保持清晰间距、互不碰触或遮挡。\n\n"
-            "2.2–3.2秒：同步平顺收回\n"
-            "所有宠物同步轻快收回脖颈与胸肩，脸部透视大小平顺退回首帧各自原位。\n\n"
-            "3.2–4.0秒：共同回归待机\n"
-            "所有宠物完全回到 <Picture 1>（首帧 <Picture 1> 与尾帧 <Picture 2>）的正面端正姿态、表情与视线，自然轻眨眼一次，实现无缝循环。\n\n"
-            "【重要约束】\n"
-            "1. 所有宠物在各自横向位置上同步向正前方凑近与收回，彼此保持清晰间距、不歪向同伴、互不遮挡穿模。\n"
-            "2. 凑近全程保持原本平视高度以产生自然近景放大感，双前爪稳贴黑条上沿，双唇稳稳闭合贴合、下颌不动，绝不改变任何宠物的原本物种或外貌。\n"
-            "3. 无人物、无参考图以外的动物、无道具光点、无文字水印。无对白、无旁白、无背景音乐。"
-        )
-    return (
-        "完全以 <Picture 1> 作为唯一视觉锚点（视频首帧 <Picture 1> 与尾帧 <Picture 2> 均为同一张 <Picture 1>），"
-        "生成一段 4 秒的多宠待机壁纸循环动画。\n\n"
-        f"{_MULTI_WALLPAPER_VIDEO_ANCHOR}\n\n"
-        "【动作过程：总时长 4 秒，多宠错落灵动待机】\n"
-        "0.0–0.5秒：自然起动\n"
-        "所有宠物保持 <Picture 1> 的初始姿态、各自原有嘴部形态与正面视线，双前爪稳稳搭在黑条上沿，伴随轻柔呼吸与耳朵轻微微动。\n\n"
-        "0.5–1.8秒：错落歪头与灵动神态\n"
-        "每只宠物留在各自原有横向位置、双前爪稳贴黑条上沿，彼此保持清晰间距，以略有错落的自然节奏展现可爱待机神态："
-        "一侧的宠物轻快微微歪头约 10°–12°、双耳灵动微弹，眼神明亮亲切地注视镜头；"
-        "身旁的同伴略微错拍地自然轻眨眼、耳朵轻动并伴随极轻柔的反向微歪头或微微抬颌，神情生动自然而不机械齐动。\n\n"
-        "1.8–3.0秒：柔和互动感与轻眨眼\n"
-        "先前歪头的宠物平稳回正并自然轻眨眼一次，另一侧的宠物轻柔微点一下头或短暂轻瞥身旁同伴后再望回正前方，双耳柔和微动；"
-        "每只宠物的嘴部全程保持与 <Picture 1> 一致的自然柔和状态。\n\n"
-        "3.0–4.0秒：共同回归待机\n"
-        "所有宠物同步平稳回到 <Picture 1>（首帧 <Picture 1> 与尾帧 <Picture 2>）的端正正面姿态、表情与视线，实现无缝循环。\n\n"
-        "【重要约束】\n"
-        "1. 每只宠物全程严格保持 <Picture 1> 中原本的物种与外观，绝不发生跨物种变形或特征混淆。\n"
-        "2. 所有动作严格限制在各自原位内，双前爪稳贴黑条上沿不越界遮挡同伴，不凭空出现原图未见的尾巴、躯干或多余肢体，不夸张张嘴。\n"
-        "3. 无人物、无参考图以外的动物、无道具特效、无文字水印。无对白、无旁白、无背景音乐。"
-    )
-
-
 def build_preset_prompt(
     req: PresetPromptRequest,
     current_settings: dict,
 ) -> dict[str, Any]:
     """根据请求 req 和默认配置 current_settings，返回调试提示词与推荐参数。"""
+    templates = current_settings.get("prompt_templates")
+    if templates is None:
+        templates = load_prompt_templates()
     if req.preset.startswith("desktop-"):
-        return _build_desktop_preset(req)
+        return _build_desktop_preset(req, templates[f"desktop.{req.species}"])
 
     label = WALLPAPER_SPECIES_NAMES[req.species]
     kling_refs = KLING_IMAGE_4_REFS if req.model_name == "kling-4.0" else KLING_IMAGE_REFS
@@ -820,7 +504,7 @@ def build_preset_prompt(
     if req.media_type == "image":
         image_prompt = prompts[req.species]["image"] if req.species != "multi" else ""
         if req.preset == "portrait":
-            prompt = portrait_prompt(image_prompt, req.species, image_ref=image_refs[0])
+            prompt = portrait_prompt(image_prompt, req.species, image_ref=image_refs[0], templates=templates)
             recommended: dict[str, Any] = (
                 {"width": PORTRAIT_IMAGE_SIZE[0], "height": PORTRAIT_IMAGE_SIZE[1]}
                 if req.provider == "comfyui"
@@ -834,7 +518,7 @@ def build_preset_prompt(
             }
         # 待机图 (16:9)
         decoration = {"background": req.background, "accessory": req.accessory}
-        prompt = styled_idle_prompt(image_prompt, decoration, req.species, image_refs=image_refs)
+        prompt = styled_idle_prompt(image_prompt, decoration, req.species, image_refs=image_refs, templates=templates)
         recommended = (
             {"width": current_settings["image_width"], "height": current_settings["image_height"]}
             if req.provider == "comfyui"
@@ -854,10 +538,10 @@ def build_preset_prompt(
     slot_names = {"idle-video": "待机动画", "left": "左侧交互", "center": "中央交互", "right": "右侧交互"}
     prompt_key = slot_map.get(req.preset, "idle")
     base = (
-        _multi_wallpaper_video_prompt(prompt_key)
+        templates["wallpaper.multi"][prompt_key]
         if req.species == "multi" else prompts[req.species][prompt_key]
     )
-    source_prompt = styled_video_prompt(base) if req.include_decoration_constraint else base
+    source_prompt = styled_video_prompt(base, templates=templates) if req.include_decoration_constraint else base
     prompt = source_prompt
     if req.provider == "kling":
         prompt = normalize_kling_video_prompt(
@@ -887,7 +571,7 @@ def build_generation_options(
     target: GenerationOptionsTarget, settings: Settings, defaults: dict, saved: dict, *,
     accessory: Accessory = "none",
 ) -> dict[str, Any]:
-    """合并指定用途的内置设置与已保存字段，返回编辑用提示词、原文、参数及自定义状态。"""
+    """合并指定用途的默认设置与已保存字段，返回编辑用提示词、原文、参数及自定义状态。"""
     is_image = target.media_type == "image"
     background = saved.get("background", "blue")
     initial = {}
@@ -915,6 +599,7 @@ def build_generation_options(
         )
         source = render_saved_idle_prompt(
             source, background, accessory, image_refs=refs, apply_decoration=accessory != "none",
+            templates=defaults.get("prompt_templates"),
         )
 
     overrides = {key: value for key, value in saved.items() if key not in {"prompt", "background"}}
@@ -949,7 +634,7 @@ def build_generation_options(
 def apply_generation_option_update(
     body: SaveGenerationOptionRequest, settings: Settings, defaults: dict, saved: dict,
 ) -> dict:
-    """将提示词或参数保存请求合入预设快照，仅保留与代码内置默认不同的差异项。"""
+    """用当前设置 saved 校验保存请求，只返回本次所保存类型的差异项。"""
     builtin = build_generation_options(body, settings, defaults, {})
     current = build_generation_options(body, settings, defaults, saved)
     is_multi = body.species == "multi"
@@ -963,13 +648,12 @@ def apply_generation_option_update(
             else builtin["source_prompt"]
         )
         if not is_multi:
-            validate_active_generation_prompt(body, {**current["params"], "prompt": stored_prompt})
-        next_saved = {key: value for key, value in saved.items() if key not in {"prompt", "background"}}
-        if stored_prompt != builtin_prompt:
-            next_saved["prompt"] = stored_prompt
-            if body.preset == "idle":
-                next_saved["background"] = background
-        return next_saved
+            validate_active_generation_prompt(
+                body, {**current["params"], "prompt": stored_prompt}, templates=defaults.get("prompt_templates"),
+            )
+        if stored_prompt == builtin_prompt:
+            return {}
+        return {"prompt": stored_prompt, "background": background} if body.preset == "idle" else {"prompt": stored_prompt}
 
     params = body.parameters(
         {**current["params"], **body.params, "prompt": current["source_prompt"]},
@@ -985,15 +669,9 @@ def apply_generation_option_update(
         updated = build_generation_options(body, settings, defaults, next_saved)
         validate_active_generation_prompt(
             body, {**updated["params"], "prompt": next_saved.get("prompt", updated["source_prompt"])},
+            templates=defaults.get("prompt_templates"),
         )
-    return next_saved
-
-
-def reset_generation_option_state(saved: dict, kind: Literal["prompt", "params"]) -> dict:
-    """移除已保存的提示词或参数覆盖，保留另一项的自定义内容。"""
-    if kind == "prompt":
-        return {key: value for key, value in saved.items() if key not in {"prompt", "background"}}
-    return {key: value for key, value in saved.items() if key in {"prompt", "background"}}
+    return diff_params
 
 
 def other_debug_provider(provider: DebugProvider) -> DebugProvider:
@@ -1069,15 +747,16 @@ def build_named_generation_options(
     target: GenerationOptionsTarget,
     settings: Settings,
     saved: dict,
-    current_named: dict,
-    other_named: dict,
+    current_prompts: dict,
+    other_prompts: dict,
+    named_params: dict,
     *,
     auto_format_prompt: bool = True,
 ) -> dict[str, dict]:
     """合并本分支与另一分支的命名提示词并按本分支格式转换，参数仍保持各自独立。"""
     model_name, last_frame_mode = _target_prompt_format_options(target.provider, target.media_type, settings, saved)
-    prompts = dict(current_named.get("prompt", {}))
-    for name, text in other_named.get("prompt", {}).items():
+    prompts = dict(current_prompts)
+    for name, text in other_prompts.items():
         if name not in prompts and isinstance(text, str):
             prompts[name] = format_prompt_for_provider(
                 text,
@@ -1087,7 +766,6 @@ def build_named_generation_options(
                 last_frame_mode=last_frame_mode,
             )
     if target.provider == "kling" and auto_format_prompt:
-        other_prompts = other_named.get("prompt", {})
         formatted_prompts: dict[str, Any] = {}
         for name, text in prompts.items():
             if not isinstance(text, str):
@@ -1119,7 +797,7 @@ def build_named_generation_options(
         prompts = formatted_prompts
     return {
         "prompt": dict(sorted(prompts.items())),
-        "params": dict(current_named.get("params", {})),
+        "params": named_params,
     }
 
 

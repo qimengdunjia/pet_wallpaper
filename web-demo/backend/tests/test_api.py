@@ -28,8 +28,10 @@ from app.comfyui import ComfyUIGenerationProvider  # noqa: E402
 from app.config import Settings  # noqa: E402
 from app.db import DemoDatabase  # noqa: E402
 from app.debug_runner import DebugRunner  # noqa: E402
+from app.desktop_pet import DesktopPetGenerator  # noqa: E402
 from app.main import create_app  # noqa: E402
 from app.providers import BaseGenerationProvider, KlingGenerationProvider  # noqa: E402
+from app.worker import GenerationWorker  # noqa: E402
 
 
 def _make_jpeg_bytes(width: int = 640, height: int = 480, color: tuple[int, int, int] = (220, 140, 80)) -> bytes:
@@ -149,6 +151,59 @@ def test_switch_production_providers_routes_new_jobs_and_persists(tmp_path: Path
         assert meta["production_providers"] == {"wallpaper": "kling", "desktop": "comfyui"}
         assert client.get("/api/config").json()["provider"] == "kling"
         assert client.get(f"/api/generations/{first['id']}").json()["job"]["provider"] == "comfyui"
+
+
+def test_new_jobs_reload_default_prompts_without_restart(tmp_path: Path, monkeypatch):
+    """验证同一个后端读取修改后的默认提示词，已建壁纸和桌宠任务使用建单时的版本。"""
+    monkeypatch.setattr(GenerationWorker, "enqueue", lambda self, job_id: None)
+    monkeypatch.setattr(DesktopPetGenerator, "_enqueue", lambda self, job: None)
+    settings = _make_settings(tmp_path, provider="comfyui", settings_password="prompt-test")
+    app = create_app(settings)
+
+    with TestClient(app) as client:
+        token = client.post("/api/settings/unlock", json={"password": "prompt-test"}).json()["token"]
+        headers = {"Authorization": f"Bearer {token}"}
+        options_url = "/api/debug/generation-options"
+        target = {"provider": "comfyui", "media_type": "image", "preset": "portrait", "species": "cat"}
+
+        def submit_jobs(session: str) -> tuple[str, str]:
+            """为指定会话建壁纸和桌宠任务，返回两项任务 ID。"""
+            request_headers = {"X-Demo-Session": session}
+            pet = client.post("/api/pets", headers=request_headers, json={"species": "cat"}).json()["pet"]
+            wallpaper = client.post(
+                "/api/generations", headers=request_headers,
+                data={"pet_id": pet["id"], "idempotency_key": "wallpaper", "require_decoration": "true"},
+                files={"photo": ("pet.jpg", _make_jpeg_bytes(), "image/jpeg")},
+            )
+            desktop = client.post("/api/desktop-pets/preset-cat", headers=request_headers, data={"request_key": "desktop"})
+            assert wallpaper.status_code == 202, wallpaper.json()
+            assert desktop.status_code == 202, desktop.json()
+            return wallpaper.json()["job"]["id"], desktop.json()["job"]["id"]
+
+        old_wallpaper, old_desktop = submit_jobs("prompt-before")
+        initial = client.post(options_url, headers=headers, json=target).json()["source_prompt"]
+        config = settings.data_dir / "prompts.json"
+        catalog = json.loads(config.read_text(encoding="utf-8"))
+        portrait = catalog["active"]["portrait"]["cat"]
+        portrait["prompt"] = "配置更新正面照。" + portrait["prompt"]
+        desktop = catalog["active"]["desktop.cat"]["desktop-idle"]
+        desktop["prompt"] = "配置更新桌宠。" + desktop["prompt"]
+        config.write_text(json.dumps(catalog, ensure_ascii=False), encoding="utf-8")
+
+        current = client.post(options_url, headers=headers, json=target).json()["source_prompt"]
+        assert current == "配置更新正面照。" + initial
+        new_wallpaper, new_desktop = submit_jobs("prompt-after")
+
+        def portrait_template(job_id: str) -> str:
+            """从指定壁纸任务读取拍摄正面照所用的模板。"""
+            return app.state.db.get_job_any(job_id)["generation_config"]["prompt_templates"]["portrait"]["cat"]
+
+        assert portrait_template(new_wallpaper) == "配置更新正面照。" + portrait_template(old_wallpaper)
+        desktop_templates = {
+            job["id"]: json.loads(job["generation_presets_json"])["prompt_templates"]["desktop.cat"]["desktop-idle"]
+            for job in app.state.db.list_desktop_jobs()
+        }
+        assert desktop_templates[new_desktop] == "配置更新桌宠。" + desktop_templates[old_desktop]
 
 
 def test_decoration_waits_for_confirmation_across_restart(tmp_path: Path):

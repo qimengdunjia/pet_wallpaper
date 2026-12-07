@@ -10,6 +10,8 @@ from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 
+from .prompt_templates import PROMPT_FIELDS, prompt_scope
+
 
 def now_iso() -> str:
     """生成带 UTC 时区的 ISO 8601 时间戳。"""
@@ -286,10 +288,10 @@ class DemoDatabase:
             ).fetchall()
         return {row["preset"]: json.loads(row["params_json"]) for row in rows}
 
-    def update_generation_options(
+    def update_generation_params(
         self, provider: str, species: str, preset: str, update: Callable[[dict], dict],
     ) -> None:
-        """读取指定供应商、物种和用途的当前设置并应用 update，结果为空时清理记录，校验失败时回滚。"""
+        """对指定供应商、物种和用途的参数应用 update，空结果清理记录，校验失败时回滚。"""
         with self._lock, self._conn:
             self._conn.execute("BEGIN IMMEDIATE")
             row = self._conn.execute(
@@ -309,38 +311,53 @@ class DemoDatabase:
                     (provider, species, preset, json.dumps(params, ensure_ascii=False)),
                 )
 
-    def get_named_generation_options(self, provider: str, species: str, preset: str) -> dict:
-        """返回指定供应商、物种和用途下分别命名的提示词和参数。"""
-        entries: dict[str, dict] = {"prompt": {}, "params": {}}
+    def get_named_generation_params(self, provider: str, species: str, preset: str) -> dict:
+        """返回指定供应商、物种和用途下按名称索引的参数。"""
         with self._lock:
-            for row in self._conn.execute(
-                "SELECT kind, name, value_json FROM named_generation_options "
-                "WHERE provider = ? AND species = ? AND preset = ? ORDER BY name",
+            rows = self._conn.execute(
+                "SELECT name, value_json FROM named_generation_options "
+                "WHERE provider = ? AND species = ? AND preset = ? AND kind = 'params' ORDER BY name",
                 (provider, species, preset),
-            ):
-                entries[row["kind"]][row["name"]] = json.loads(row["value_json"])
-        return entries
+            ).fetchall()
+        return {row["name"]: json.loads(row["value_json"]) for row in rows}
 
-    def save_named_generation_option(
-        self, provider: str, species: str, preset: str, kind: str, name: str, value: str | dict,
+    def save_named_generation_params(
+        self, provider: str, species: str, preset: str, name: str, value: dict,
     ) -> None:
-        """保存指定范围内的命名提示词或参数 value，同类同名时更新内容。"""
-        self.save_named_generation_options([(provider, species, preset, kind, name, value)])
-
-    def save_named_generation_options(
-        self, entries: list[tuple[str, str, str, str, str, str | dict]],
-    ) -> None:
-        """在单个事务内批量保存或更新命名提示词或参数。"""
-        rows = [
-            (provider, species, preset, kind, name, json.dumps(value, ensure_ascii=False))
-            for provider, species, preset, kind, name, value in entries
-        ]
+        """保存指定范围内的命名参数 value，同名时更新内容。"""
         with self._lock, self._conn:
-            self._conn.executemany(
-                "INSERT INTO named_generation_options VALUES (?, ?, ?, ?, ?, ?) "
+            self._conn.execute(
+                "INSERT INTO named_generation_options VALUES (?, ?, ?, 'params', ?, ?) "
                 "ON CONFLICT(provider, species, preset, kind, name) DO UPDATE SET value_json = excluded.value_json",
-                rows,
+                (provider, species, preset, name, json.dumps(value, ensure_ascii=False)),
             )
+
+    def migrate_prompt_settings(self, save: Callable[[dict, dict], None]) -> None:
+        """将旧生效和命名提示词交给 save 持久化，成功后移除已转移的配置字段。"""
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            active = {}
+            for row in self._conn.execute(
+                "SELECT provider, species, preset, params_json FROM generation_presets "
+                "WHERE json_type(params_json, '$.prompt') = 'text'"
+            ):
+                scope = prompt_scope(row["provider"], row["species"], row["preset"])
+                active[scope] = {key: value for key, value in json.loads(row["params_json"]).items() if key in PROMPT_FIELDS}
+            named = {}
+            for row in self._conn.execute(
+                "SELECT provider, species, preset, name, value_json FROM named_generation_options WHERE kind = 'prompt'"
+            ):
+                scope = prompt_scope(row["provider"], row["species"], row["preset"])
+                named.setdefault(scope, {})[row["name"]] = json.loads(row["value_json"])
+            save(active, named)
+            if active:
+                self._conn.execute(
+                    "UPDATE generation_presets SET params_json = json_remove(params_json, '$.prompt', '$.background') "
+                    "WHERE json_type(params_json, '$.prompt') = 'text'"
+                )
+                self._conn.execute("DELETE FROM generation_presets WHERE params_json = '{}'")
+            if named:
+                self._conn.execute("DELETE FROM named_generation_options WHERE kind = 'prompt'")
 
     def close(self) -> None:
         with self._lock:

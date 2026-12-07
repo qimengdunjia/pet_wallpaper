@@ -43,7 +43,6 @@ from .debug_runner import (
     build_generation_options,
     build_named_generation_options,
     other_debug_provider,
-    reset_generation_option_state,
     resolve_named_prompt_pair,
     save_uploaded_debug_image,
     validate_debug_prompt,
@@ -60,6 +59,9 @@ from .desktop_pet import (
 )
 from .generation_settings import SettingsAccess, SettingsLogin, default_generation_settings
 from .media import PhotoValidationError, inspect_image, inspect_video, normalize_photo
+from .prompt_templates import (
+    PromptStore, active_prompt_entry, load_prompt_templates, merge_prompt_overrides, prompt_scope, shared_prompt_templates,
+)
 from .providers import (
     BaseGenerationProvider,
     ProviderError,
@@ -361,10 +363,10 @@ def create_app(
     """构造独立 FastAPI 实例；支持注入自定义配置、测试供应商与调试执行器。"""
     config = settings or Settings.from_env()
     db = DemoDatabase(config.data_dir / "demo.sqlite3")
+    prompt_store = PromptStore(config.data_dir)
     worker = GenerationWorker(config, db, provider)
     runner = debug_runner or DebugRunner(config, db)
     settings_access = SettingsAccess(config.data_dir, config.settings_password)
-    default_generation = default_generation_settings(config.provider)
     desktop_recognizer = DesktopPetRecognizer(config.assets_dir / "desktop-pets" / "nanodet.onnx")
     desktop_generator = DesktopPetGenerator(config, db, runner)
 
@@ -383,8 +385,10 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
-        await worker.start()
         try:
+            await worker.start()
+            with prompt_store.locked():
+                db.migrate_prompt_settings(prompt_store.import_legacy)
             await runner.start()
             desktop_generator.start()
             yield
@@ -474,7 +478,9 @@ def create_app(
         """返回 ComfyUI 与可灵的默认模型、参数、预置提示词及参考图列表。"""
         require_settings_token(authorization)
         return {
-            **build_debug_meta(config, default_generation),
+            **build_debug_meta(
+                config, default_generation_settings(config.provider, templates=load_prompt_templates(config.data_dir)),
+            ),
             "production_providers": production_providers(),
         }
 
@@ -495,15 +501,23 @@ def create_app(
     def get_debug_generation_options(body: GenerationOptionsQuery, authorization: str = Header(default="")):
         """返回当前选择的壁纸或桌宠默认值，以及跨分支同步的命名提示词和本分支命名参数。"""
         require_settings_token(authorization)
-        saved = db.get_generation_presets(body.provider, body.species).get(body.preset, {})
-        built = build_generation_options(body, config, default_generation, saved, accessory=body.accessory)
+        scope = prompt_scope(body.provider, body.species, body.preset)
+        with prompt_store.locked():
+            catalog = prompt_store.read()
+            saved = {
+                **db.get_generation_presets(body.provider, body.species).get(body.preset, {}),
+                **active_prompt_entry(catalog, body.species, body.preset).get(body.provider, {}),
+            }
+        defaults = default_generation_settings(body.provider, templates=shared_prompt_templates(catalog))
+        built = build_generation_options(body, config, defaults, saved, accessory=body.accessory)
         other = other_debug_provider(body.provider)
         named = build_named_generation_options(
             body,
             config,
             saved,
-            db.get_named_generation_options(body.provider, body.species, body.preset),
-            db.get_named_generation_options(other, body.species, body.preset),
+            catalog["named"].get(scope, {}),
+            catalog["named"].get(prompt_scope(other, body.species, body.preset), {}),
+            db.get_named_generation_params(body.provider, body.species, body.preset),
             auto_format_prompt=bool(built["params"].get("auto_format_prompt", True)),
         )
         return {**built, "named": named}
@@ -519,25 +533,41 @@ def create_app(
         """分别持久化提示词和参数差异项；命名提示词在 ComfyUI 与可灵分支间自动转换格式并双向同步。"""
         require_settings_token(authorization)
         try:
-            if body.name is None:
-                db.update_generation_options(
-                    body.provider, body.species, body.preset,
-                    lambda saved: apply_generation_option_update(body, config, default_generation, saved),
-                )
-            elif body.prompt is not None:
-                other = other_debug_provider(body.provider)
-                saved_by_provider = {
-                    body.provider: db.get_generation_presets(body.provider, body.species).get(body.preset, {}),
-                    other: db.get_generation_presets(other, body.species).get(body.preset, {}),
-                }
-                pair = resolve_named_prompt_pair(body, body.prompt, config, saved_by_provider)
-                db.save_named_generation_options([
-                    (provider, body.species, body.preset, "prompt", body.name, text)
-                    for provider, text in pair.items()
-                ])
+            if body.prompt is not None:
+                with prompt_store.edit() as catalog:
+                    if body.name is None:
+                        entry = active_prompt_entry(catalog, body.species, body.preset)
+                        saved_params = db.get_generation_presets(body.provider, body.species).get(body.preset, {})
+                        defaults = default_generation_settings(body.provider, templates=shared_prompt_templates(catalog))
+                        updated = apply_generation_option_update(
+                            body, config, defaults, {**saved_params, **entry.get(body.provider, {})},
+                        )
+                        if updated:
+                            entry[body.provider] = updated
+                        else:
+                            entry.pop(body.provider, None)
+                    else:
+                        other = other_debug_provider(body.provider)
+                        saved_by_provider = {
+                            provider: db.get_generation_presets(provider, body.species).get(body.preset, {})
+                            for provider in (body.provider, other)
+                        }
+                        pair = resolve_named_prompt_pair(body, body.prompt, config, saved_by_provider)
+                        for provider, prompt in pair.items():
+                            key = prompt_scope(provider, body.species, body.preset)
+                            catalog["named"].setdefault(key, {})[body.name] = prompt
+            elif body.name is None:
+                with prompt_store.locked():
+                    catalog = prompt_store.read()
+                    defaults = default_generation_settings(body.provider, templates=shared_prompt_templates(catalog))
+                    active = active_prompt_entry(catalog, body.species, body.preset).get(body.provider, {})
+                    db.update_generation_params(
+                        body.provider, body.species, body.preset,
+                        lambda saved: apply_generation_option_update(body, config, defaults, {**saved, **active}),
+                    )
             else:
                 value = body.parameters({**body.params, "prompt": "调试参数"}, active=False)
-                db.save_named_generation_option(body.provider, body.species, body.preset, "params", body.name, value)
+                db.save_named_generation_params(body.provider, body.species, body.preset, body.name, value)
         except ValidationError as exc:
             raise HTTPException(422, exc.errors()[0]["msg"]) from exc
         except (ValueError, ProviderError) as exc:
@@ -549,12 +579,14 @@ def create_app(
 
     @app.post("/api/debug/generation-options/reset")
     def reset_debug_generation_option(body: ResetGenerationOptionRequest, authorization: str = Header(default="")):
-        """清除已保存的默认提示词或参数覆盖，恢复代码内置默认。"""
+        """恢复提示词共用版本或当前默认参数。"""
         require_settings_token(authorization)
-        db.update_generation_options(
-            body.provider, body.species, body.preset,
-            lambda saved: reset_generation_option_state(saved, body.kind),
-        )
+        if body.kind == "prompt":
+            with prompt_store.edit() as catalog:
+                active_prompt_entry(catalog, body.species, body.preset).pop(body.provider, None)
+        else:
+            with prompt_store.locked():
+                db.update_generation_params(body.provider, body.species, body.preset, lambda saved: {})
         return get_debug_generation_options(
             GenerationOptionsQuery(**body.model_dump(include={"provider", "media_type", "preset", "species", "accessory"})),
             authorization,
@@ -986,7 +1018,6 @@ def create_app(
         else:
             raise HTTPException(422, "请上传一张清晰的宠物正面照")
 
-        selected = default_generation
         mode = retry_job["provider"] if retry_job else production_providers()["wallpaper"]
         mock_options: dict = {}
         if mode == "mock" and config.mock_controls_enabled:
@@ -1001,14 +1032,25 @@ def create_app(
         if retry_job:
             generation_config = retry_job["generation_config"]
         elif mode != "mock":
-            # 保存生成参数快照，供装扮确认、查询恢复及失败重试复用。
-            stored = db.get_generation_presets(mode, pet["species"])
-            presets = {key: stored[key] for key in ("portrait", "idle", "idle-video", "left", "center", "right") if key in stored}
+            # 保存提示词与参数快照，供装扮确认、查询恢复及失败重试复用。
+            species = pet["species"]
+            with prompt_store.locked():
+                catalog = prompt_store.read()
+                saved_params = db.get_generation_presets(mode, species)
+            selected = default_generation_settings(mode, templates=shared_prompt_templates(catalog))
+            presets = merge_prompt_overrides(
+                catalog, mode, species, saved_params, ("portrait", "idle", "idle-video", "left", "center", "right"),
+            )
             generation_config = {
-                "prompts": selected["prompts"][pet["species"]],
+                "prompts": selected["prompts"][species],
                 "presets": presets,
                 **{key: selected[key] for key in ("image_width", "image_height", "video_width", "video_height")},
             }
+            if require_decoration:
+                generation_config["prompt_templates"] = {
+                    key: section for key, section in selected["prompt_templates"].items()
+                    if key in {"portrait", f"idle.{species}", "decoration"} or key.startswith("accessory.")
+                }
             if mode == "comfyui":
                 generation_config["comfyui_base_url"] = config.comfyui_base_url
                 if not require_decoration and "prompt" not in presets.get("idle", {}):
@@ -1031,7 +1073,10 @@ def create_app(
                     for slot in ("idle", "left", "center", "right"):
                         if ("idle-video" if slot == "idle" else slot) in presets:
                             continue
-                        prompt = styled_video_prompt(prompts[slot]) if require_decoration else prompts[slot]
+                        prompt = (
+                            styled_video_prompt(prompts[slot], templates=generation_config["prompt_templates"])
+                            if require_decoration else prompts[slot]
+                        )
                         format_kling_video_prompt(prompt, model=config.kling_video_model)
                 except ProviderError as exc:
                     raise HTTPException(422, str(exc)) from exc

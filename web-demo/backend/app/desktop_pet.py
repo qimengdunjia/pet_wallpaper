@@ -24,6 +24,7 @@ from .debug_runner import (
     DESKTOP_CHROMA, DESKTOP_VIDEO_SIZE, DebugRunner, GenerationOptionsTarget, build_generation_options,
 )
 from .media import AssetValidationError
+from .prompt_templates import PromptStore, load_prompt_templates, merge_prompt_overrides, shared_prompt_templates
 from .providers import ProviderError
 
 logger = logging.getLogger(__name__)
@@ -181,6 +182,7 @@ class DesktopPetGenerator:
         self.settings = settings
         self.db = db
         self.runner = runner
+        self.prompts = PromptStore(settings.data_dir)
         self.tasks: dict[str, asyncio.Task] = {}  # 本进程中每套素材只允许一个调度协程
 
     def preset_source(self, species: str) -> bytes:
@@ -217,8 +219,16 @@ class DesktopPetGenerator:
         folder.mkdir(parents=True)
         try:
             (folder / "source.jpg").write_bytes(source)
-            presets = self.db.get_generation_presets(provider, pet["species"])
-            snapshot = {preset: presets[preset] for preset, _ in DESKTOP_STEPS.values() if preset in presets}
+            species = pet["species"]
+            with self.prompts.locked():
+                catalog = self.prompts.read()
+                saved_params = self.db.get_generation_presets(provider, species)
+            snapshot = merge_prompt_overrides(
+                catalog, provider, species, saved_params, (preset for preset, _ in DESKTOP_STEPS.values()),
+            )
+            # 冻结该物种当前的共用模板，供各阶段以及任务恢复使用。
+            section = f"desktop.{species}"
+            snapshot["prompt_templates"] = {section: shared_prompt_templates(catalog)[section]}
             job = self.db.submit_desktop_job(
                 session_id, pet["id"], job_id, request_key, pet["species"], provider, snapshot,
             )
@@ -318,8 +328,11 @@ class DesktopPetGenerator:
         media_type = "image" if is_image else "video"
         target = GenerationOptionsTarget(provider=provider, media_type=media_type, preset=preset, species=job["species"])
         # 每个子任务读取整套生成开始时的设置快照。
-        saved = json.loads(job.get("generation_presets_json") or "{}").get(preset, {})
-        options = build_generation_options(target, self.settings, {}, saved)
+        snapshot = json.loads(job.get("generation_presets_json") or "{}")
+        templates = snapshot.get("prompt_templates")
+        if templates is None:
+            templates = load_prompt_templates(self.settings.data_dir)
+        options = build_generation_options(target, self.settings, {"prompt_templates": templates}, snapshot.get(preset, {}))
         endpoint = self.settings.comfyui_base_url if provider == "comfyui" else self.settings.kling_base_url
         self.db.create_debug_run(
             run_id=run_id, session_id=internal_session, provider=provider, media_type=media_type,

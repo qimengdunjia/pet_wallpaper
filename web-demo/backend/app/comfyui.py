@@ -18,6 +18,7 @@ from .comfyui_workflows import ComfyUIImageParams, ComfyUIVideoParams, OUTPUT_NO
 from .config import Settings
 from .decoration import PORTRAIT_IMAGE_SIZE, portrait_prompt, render_saved_idle_prompt, styled_idle_prompt, styled_video_prompt
 from .generation_settings import default_generation_settings, default_wallpaper_video_duration
+from .prompt_templates import load_prompt_templates
 from .providers import BaseGenerationProvider, PersistRemoteFn, ProgressFn, ProviderError
 
 # 生图阶段（正面照与待机图）统一使用固定采样种子。
@@ -238,7 +239,10 @@ class ComfyUIGenerationProvider(BaseGenerationProvider):
     ) -> tuple[Path, dict[str, Path]]:
         """执行 job 的参数快照，用 pet 选择默认物种，回调持久化状态并返回本地素材路径。"""
         output_dir.mkdir(parents=True, exist_ok=True)
-        config = job.get("generation_config") or default_generation_settings("comfyui")
+        config = job.get("generation_config") or default_generation_settings(
+            "comfyui", templates=load_prompt_templates(self.settings.data_dir),
+        )
+        templates = config.get("prompt_templates")
         remote = dict(job.get("remote_tasks") or {})
         idle_record = remote.get("idle", {})
         base = config.get("comfyui_base_url") or idle_record.get("base_url") or self.settings.comfyui_base_url
@@ -249,6 +253,8 @@ class ComfyUIGenerationProvider(BaseGenerationProvider):
         current_progress = job.get("progress", 0)
         portrait_only = job.get("portrait_only")
         decoration = job.get("decoration")
+        if templates is None and (portrait_only or decoration):
+            templates = load_prompt_templates(self.settings.data_dir)
         presets = config.get("presets", {})
 
         async def advance(stage: str, progress: int) -> None:
@@ -269,11 +275,14 @@ class ComfyUIGenerationProvider(BaseGenerationProvider):
                 prompt = saved.get("prompt", prompts[prompt_key])
                 if has_saved_prompt and stage == "idle":
                     choices = decoration or {"background": saved.get("background", "blue"), "accessory": "none"}
-                    prompt = render_saved_idle_prompt(prompt, **choices, apply_decoration=bool(decoration))
+                    prompt = render_saved_idle_prompt(prompt, **choices, apply_decoration=bool(decoration), templates=templates)
                 elif not has_saved_prompt and stage == "portrait":
-                    prompt = portrait_prompt(prompt, pet["species"])
+                    prompt = portrait_prompt(prompt, pet["species"], templates=templates)
                 elif decoration and stage != "portrait":
-                    prompt = styled_idle_prompt(prompt, decoration, pet["species"]) if is_image else styled_video_prompt(prompt)
+                    prompt = (
+                        styled_idle_prompt(prompt, decoration, pet["species"], templates=templates)
+                        if is_image else styled_video_prompt(prompt, templates=templates)
+                    )
                 size = PORTRAIT_IMAGE_SIZE if stage == "portrait" else (config[f"{kind}_width"], config[f"{kind}_height"])
                 prefix = f"pet_wallpaper_demo/{job_id}/{stage}"
                 if is_image:

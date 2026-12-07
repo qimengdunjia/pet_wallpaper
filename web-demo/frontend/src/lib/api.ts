@@ -285,7 +285,7 @@ export function fetchGenerationOptions(
   });
 }
 
-/** 清除已保存的默认提示词或参数覆盖，恢复代码内置默认。 */
+/** 清除已保存的提示词或参数覆盖，恢复当前默认值。 */
 export function resetGenerationOption(
   token: string,
   input: GenerationOptionsTarget & { kind: "prompt" | "params"; accessory?: import("@/types").DecorationAccessory },

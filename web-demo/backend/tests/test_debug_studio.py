@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import time
 from dataclasses import replace
 from io import BytesIO
@@ -20,8 +21,9 @@ from app.debug_runner import (
     build_debug_kling_image_request, build_debug_meta, build_preset_prompt,
     validate_debug_prompt,
 )
-from app.generation_settings import DEFAULT_PROMPTS, default_generation_settings
+from app.generation_settings import default_generation_settings
 from app.main import create_app
+from app.prompt_templates import load_prompt_templates
 
 ASSETS_DIR = Path(__file__).resolve().parents[2] / "assets"
 SAMPLE_MP4 = ASSETS_DIR / "samples" / "cat" / "left.mp4"
@@ -1074,8 +1076,9 @@ def test_desktop_image_presets_enforce_identity_fidelity_and_chroma_key(species:
 
 
 def test_generation_options_diff_storage_reset_and_accessory_sync(tmp_path: Path):
-    """验证差异保存不锁死内置默认值、提示词与参数可独立恢复默认，且待机图查询支持配饰同步。"""
-    app = create_app(_build_test_settings(tmp_path))
+    """验证提示词和参数独立保存与恢复默认，且待机图查询支持配饰同步。"""
+    settings = _build_test_settings(tmp_path)
+    app = create_app(settings)
     with TestClient(app) as client:
         headers = {"Authorization": f"Bearer {_unlock(client)}"}
         route = "/api/debug/generation-options"
@@ -1085,7 +1088,7 @@ def test_generation_options_diff_storage_reset_and_accessory_sync(tmp_path: Path
         assert initial["custom_prompt"] is False
         assert initial["custom_params"] is False
 
-        # 未修改内置提示词与参数直接保存时，不写入自定义覆盖，也不锁死后续代码更新。
+        # 直接保存默认值时不锁定覆盖，后续仍可采用更新后的默认。
         unchanged_prompt = client.put(route, headers=headers, json={**target, "prompt": initial["prompt"]}).json()
         unchanged_params = client.put(route, headers=headers, json={**target, "params": initial["params"]}).json()
         assert unchanged_prompt["custom_prompt"] is False
@@ -1102,11 +1105,15 @@ def test_generation_options_diff_storage_reset_and_accessory_sync(tmp_path: Path
         saved_both = client.put(route, headers=headers, json={**target, "params": {"steps": 12}}).json()
         assert saved_both["custom_prompt"] is True and saved_both["custom_params"] is True
         assert saved_both["params"]["steps"] == 12
-        assert app.state.db.get_generation_presets("comfyui", "multi")["idle"] == {
+        catalog = json.loads((settings.data_dir / "prompts.json").read_text(encoding="utf-8"))
+        assert "defaults" not in catalog
+        entry = catalog["active"]["idle.multi"]["plain"]
+        assert entry["prompt"] == load_prompt_templates()["idle.multi"]["plain"]
+        assert entry["comfyui"] == {
             "prompt": "<Picture 1> 自定义多宠待机提示词",
             "background": "blue",
-            "steps": 12,
         }
+        assert app.state.db.get_generation_presets("comfyui", "multi")["idle"] == {"steps": 12}
 
         reset_p = client.post(f"{route}/reset", headers=headers, json={**target, "kind": "prompt", "accessory": "glasses"}).json()
         assert reset_p["custom_prompt"] is False and reset_p["custom_params"] is True
@@ -1121,7 +1128,25 @@ def test_generation_options_diff_storage_reset_and_accessory_sync(tmp_path: Path
 
 def test_named_prompt_sync_and_format_conversion_across_providers(tmp_path: Path):
     """验证在 ComfyUI 或可灵任意分支新建/更新命名提示词时，另一分支自动同步并完成格式转换。"""
-    app = create_app(_build_test_settings(tmp_path))
+    settings = _build_test_settings(tmp_path)
+    app = create_app(settings)
+    config = settings.data_dir / "prompts.json"
+    shared = load_prompt_templates()
+    shared["portrait"]["cat"] = "旧文件已编辑的共用文本。" + shared["portrait"]["cat"]
+    config.write_text(json.dumps({
+        "defaults": shared,
+        "active": {"kling.cat.portrait": {"prompt": "<<<image_1>>> 旧文件中的可灵版本。"}},
+        "named": {"comfyui.dog.portrait": {"旧文件命名": "<Picture 1> 旧文件中的命名提示词。"}},
+    }), encoding="utf-8")
+    with sqlite3.connect(settings.data_dir / "demo.sqlite3") as legacy:
+        legacy.execute(
+            "INSERT INTO named_generation_options VALUES ('comfyui', 'dog', 'portrait', 'prompt', ?, ?)",
+            ("旧存量", json.dumps("<Picture 1> 狗狗旧存量。")),
+        )
+        legacy.execute(
+            "INSERT INTO generation_presets VALUES ('comfyui', 'dog', 'portrait', ?)",
+            (json.dumps({"prompt": "<Picture 1> 旧生效正面照。", "steps": 12}),),
+        )
     with TestClient(app) as client:
         headers = {"Authorization": f"Bearer {_unlock(client)}"}
         route = "/api/debug/generation-options"
@@ -1215,17 +1240,34 @@ def test_named_prompt_sync_and_format_conversion_across_providers(tmp_path: Path
         assert reformatted["prompt"] == "从 @start 起动，最终回到 @end。"
 
         # 5. 历史单边存量数据兼容 + 同名在另一分支更新时双边同步
-        app.state.db.save_named_generation_option(
-            "comfyui", "dog", "portrait", "prompt", "旧存量", "<Picture 1> 狗狗旧存量。",
-        )
         dog_kling = {"provider": "kling", "media_type": "image", "preset": "portrait", "species": "dog"}
         dog_comfy = {**dog_kling, "provider": "comfyui"}
         assert client.post(route, headers=headers, json=dog_kling).json()["named"]["prompt"]["旧存量"] == "<<<image_1>>> 狗狗旧存量。"
+        migrated = client.post(route, headers=headers, json=dog_comfy).json()
+        assert migrated["source_prompt"] == "<Picture 1> 旧生效正面照。"
+        assert migrated["params"]["steps"] == 12
+        assert app.state.db.get_generation_presets("comfyui", "dog")["portrait"] == {"steps": 12}
+        catalog = json.loads(config.read_text(encoding="utf-8"))
+        assert "defaults" not in catalog
+        cat = catalog["active"]["portrait"]["cat"]
+        assert cat["prompt"] == shared["portrait"]["cat"]
+        assert cat["kling"]["prompt"] == "<<<image_1>>> 旧文件中的可灵版本。"
+        assert migrated["named"]["prompt"]["旧文件命名"] == "<Picture 1> 旧文件中的命名提示词。"
 
         assert client.put(
             route, headers=headers, json={**dog_kling, "name": "旧存量", "prompt": "@image_1 狗狗新版。"},
         ).status_code == 200
         assert client.post(route, headers=headers, json=dog_comfy).json()["named"]["prompt"]["旧存量"] == "<Picture 1> 狗狗新版。"
+        assert client.post(f"{route}/reset", headers=headers, json={**dog_comfy, "kind": "prompt"}).status_code == 200
+
+    with TestClient(create_app(settings)) as client:
+        headers = {"Authorization": f"Bearer {_unlock(client)}"}
+        reopened = client.post(route, headers=headers, json=dog_comfy).json()
+        assert reopened["custom_prompt"] is False
+        assert reopened["params"]["steps"] == 12
+        assert reopened["named"]["prompt"]["旧存量"] == "<Picture 1> 狗狗新版。"
+        with sqlite3.connect(settings.data_dir / "demo.sqlite3") as db:
+            assert db.execute("SELECT count(*) FROM named_generation_options WHERE kind = 'prompt'").fetchone() == (0,)
 
 
 def test_cat_wallpaper_idle_video_defaults_to_3_seconds(tmp_path):

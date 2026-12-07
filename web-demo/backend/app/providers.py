@@ -722,16 +722,22 @@ class KlingGenerationProvider(BaseGenerationProvider):
     ) -> tuple[Path, dict[str, Path]]:
         """按 job 快照和 pet 物种生成或恢复任务，回调保存状态和进度，返回成品图与各段视频的本地路径。"""
         from .generation_settings import default_generation_settings, default_wallpaper_video_duration
+        from .prompt_templates import load_prompt_templates
 
         output_dir.mkdir(parents=True, exist_ok=True)
         remote = dict(job.get("remote_tasks") or {})
         species = pet["species"]
-        defaults = default_generation_settings("kling")
-        config = job.get("generation_config") or defaults
+        config = job.get("generation_config") or default_generation_settings(
+            "kling", templates=load_prompt_templates(self.settings.data_dir),
+        )
+        templates = config.get("prompt_templates")
         presets = config.get("presets", {})
         saved_prompts = config.get("prompts") or {}
-        saved_prompts = saved_prompts.get(species, saved_prompts)
-        prompts = {key: saved_prompts.get(key) or value for key, value in defaults["prompts"][species].items()}
+        prompts = saved_prompts.get(species, saved_prompts)
+        if not all(prompts.get(key) for key in ("image", "idle", "left", "center", "right")):
+            templates = templates or load_prompt_templates(self.settings.data_dir)
+            defaults = templates[f"wallpaper.{species}"]
+            prompts = {key: prompts.get(key) or value for key, value in defaults.items()}
         current_progress = job.get("progress", 0)
         state_lock = asyncio.Lock()
 
@@ -759,6 +765,8 @@ class KlingGenerationProvider(BaseGenerationProvider):
         # 正面照单独记录，确认装扮后用原照重新生成横屏待机图。
         portrait_only = job.get("portrait_only")
         decoration = job.get("decoration")
+        if templates is None and (portrait_only or decoration):
+            templates = load_prompt_templates(self.settings.data_dir)
         image_stage = "portrait" if portrait_only else "idle"
         if not portrait_only:
             for stage, _, _ in KLING_VIDEO_STAGES:
@@ -788,13 +796,15 @@ class KlingGenerationProvider(BaseGenerationProvider):
                 accessory_path = None
                 if portrait_only:
                     if "prompt" not in image_settings:
-                        prompt = portrait_prompt(prompt, species, image_ref=image_refs[0])
+                        prompt = portrait_prompt(prompt, species, image_ref=image_refs[0], templates=templates)
                 else:
                     if "prompt" in image_settings:
                         choices = decoration or {"background": image_settings.get("background", "blue"), "accessory": "none"}
-                        prompt = render_saved_idle_prompt(prompt, **choices, image_refs=image_refs, apply_decoration=bool(decoration))
+                        prompt = render_saved_idle_prompt(
+                            prompt, **choices, image_refs=image_refs, apply_decoration=bool(decoration), templates=templates,
+                        )
                     elif decoration:
-                        prompt = styled_idle_prompt(prompt, decoration, species, image_refs=image_refs)
+                        prompt = styled_idle_prompt(prompt, decoration, species, image_refs=image_refs, templates=templates)
                     if decoration and decoration["accessory"] != "none":
                         accessory_path = self.settings.assets_dir / "decoration" / f"{decoration['accessory']}.webp"
                 external_id = f"{job['id']}-{image_stage}"
@@ -838,7 +848,7 @@ class KlingGenerationProvider(BaseGenerationProvider):
                     saved = presets.get(stage, {})
                     prompt = saved.get("prompt", prompts[prompt_key])
                     if decoration:
-                        prompt = styled_video_prompt(prompt)
+                        prompt = styled_video_prompt(prompt, templates=templates)
                     stage_duration = (
                         default_wallpaper_video_duration(species, stage, duration)
                         if duration == Settings.kling_video_duration

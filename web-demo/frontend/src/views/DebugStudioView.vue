@@ -808,7 +808,7 @@ async function handleResetOption(kind: "prompt" | "params") {
         await syncKlingPrompt();
       }
     }
-    showToast(kind === "prompt" ? "已恢复内置默认提示词" : "已恢复内置默认参数", "success");
+    showToast(kind === "prompt" ? "已恢复默认提示词" : "已恢复默认参数", "success");
     return true;
   } catch (err) {
     if (!handleAuthExpired(err) && target === presetTarget.value) {

@@ -7,7 +7,7 @@ const props = defineProps<{
   names: string[];
   activeNote?: string; // 当前场景使用其他供应商时，说明默认值的生效条件。
   debugOnly?: boolean; // 调试默认值使用独立的按钮文案。
-  customized?: boolean; // 当前是否已保存过覆盖代码内置默认的自定义值。
+  customized?: boolean; // 当前是否有覆盖默认值的自定义设置。
   busy: boolean;
   save: (name?: string) => Promise<boolean>;
   reset?: () => Promise<boolean>;
@@ -44,7 +44,7 @@ async function saveActive() {
   if (await props.save()) selectedName.value = "";
 }
 
-/** 清除当前区域的自定义默认覆盖，恢复代码内置默认值。 */
+/** 清除当前区域的自定义覆盖，恢复默认值。 */
 async function resetActive() {
   if (!props.reset || props.busy) return;
   if (await props.reset()) {
