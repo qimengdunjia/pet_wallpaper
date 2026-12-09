@@ -24,6 +24,7 @@ __pycache__/
 /web-demo/frontend/node_modules/
 /web-demo/frontend/dist/
 /web-demo/backend/data/
+/web-demo/backend/.prompts*.lock
 
 # 项目本地测试素材
 /test-assets/

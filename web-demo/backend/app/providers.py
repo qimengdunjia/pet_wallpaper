@@ -728,14 +728,14 @@ class KlingGenerationProvider(BaseGenerationProvider):
         remote = dict(job.get("remote_tasks") or {})
         species = pet["species"]
         config = job.get("generation_config") or default_generation_settings(
-            "kling", templates=load_prompt_templates(self.settings.data_dir),
+            "kling", templates=load_prompt_templates(self.settings.prompts_path),
         )
         templates = config.get("prompt_templates")
         presets = config.get("presets", {})
         saved_prompts = config.get("prompts") or {}
         prompts = saved_prompts.get(species, saved_prompts)
         if not all(prompts.get(key) for key in ("image", "idle", "left", "center", "right")):
-            templates = templates or load_prompt_templates(self.settings.data_dir)
+            templates = templates or load_prompt_templates(self.settings.prompts_path)
             defaults = templates[f"wallpaper.{species}"]
             prompts = {key: prompts.get(key) or value for key, value in defaults.items()}
         current_progress = job.get("progress", 0)
@@ -766,7 +766,7 @@ class KlingGenerationProvider(BaseGenerationProvider):
         portrait_only = job.get("portrait_only")
         decoration = job.get("decoration")
         if templates is None and (portrait_only or decoration):
-            templates = load_prompt_templates(self.settings.data_dir)
+            templates = load_prompt_templates(self.settings.prompts_path)
         image_stage = "portrait" if portrait_only else "idle"
         if not portrait_only:
             for stage, _, _ in KLING_VIDEO_STAGES:

@@ -111,7 +111,7 @@ def render_saved_idle_prompt(
 ) -> str:
     """填入本次背景，按 apply_decoration 决定是否补充装扮约束，返回实际使用的自定义待机图提示词。"""
     color = f"{BACKGROUNDS[background]}（{BACKGROUND_NAMES[background]}）"
-    prompt = prompt.replace("{{BACKGROUND}}", color)
+    prompt = prompt.replace("{{BACKGROUND}}", color).replace("{background}", color)
     if not apply_decoration:
         return prompt
     if templates is None:

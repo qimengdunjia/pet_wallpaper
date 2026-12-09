@@ -56,6 +56,7 @@ class Settings:
 
     provider: ProviderMode = "mock"
     data_dir: Path = BACKEND_ROOT / "data"
+    prompts_path: Path = BACKEND_ROOT / "prompts.json"
     assets_dir: Path = WEB_DEMO_ROOT / "assets"
     frontend_dist: Path = WEB_DEMO_ROOT / "frontend" / "dist"
     mock_delay_seconds: float = 2.0
@@ -115,6 +116,7 @@ class Settings:
         return cls(
             provider=provider,
             data_dir=_resolve_path(os.getenv("DEMO_DATA_DIR"), BACKEND_ROOT / "data", BACKEND_ROOT),
+            prompts_path=_resolve_path(os.getenv("DEMO_PROMPTS_PATH"), BACKEND_ROOT / "prompts.json", BACKEND_ROOT),
             assets_dir=_resolve_path(os.getenv("DEMO_ASSETS_DIR"), WEB_DEMO_ROOT / "assets", BACKEND_ROOT),
             frontend_dist=_resolve_path(
                 os.getenv("DEMO_FRONTEND_DIST"), WEB_DEMO_ROOT / "frontend" / "dist", BACKEND_ROOT

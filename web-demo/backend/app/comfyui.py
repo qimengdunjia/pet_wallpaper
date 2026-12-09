@@ -240,7 +240,7 @@ class ComfyUIGenerationProvider(BaseGenerationProvider):
         """执行 job 的参数快照，用 pet 选择默认物种，回调持久化状态并返回本地素材路径。"""
         output_dir.mkdir(parents=True, exist_ok=True)
         config = job.get("generation_config") or default_generation_settings(
-            "comfyui", templates=load_prompt_templates(self.settings.data_dir),
+            "comfyui", templates=load_prompt_templates(self.settings.prompts_path),
         )
         templates = config.get("prompt_templates")
         remote = dict(job.get("remote_tasks") or {})
@@ -254,7 +254,7 @@ class ComfyUIGenerationProvider(BaseGenerationProvider):
         portrait_only = job.get("portrait_only")
         decoration = job.get("decoration")
         if templates is None and (portrait_only or decoration):
-            templates = load_prompt_templates(self.settings.data_dir)
+            templates = load_prompt_templates(self.settings.prompts_path)
         presets = config.get("presets", {})
 
         async def advance(stage: str, progress: int) -> None:

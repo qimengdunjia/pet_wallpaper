@@ -24,7 +24,7 @@ from .debug_runner import (
     DESKTOP_CHROMA, DESKTOP_VIDEO_SIZE, DebugRunner, GenerationOptionsTarget, build_generation_options,
 )
 from .media import AssetValidationError
-from .prompt_templates import PromptStore, load_prompt_templates, merge_prompt_overrides, shared_prompt_templates
+from .prompt_templates import PromptStore, active_prompt_templates, load_prompt_templates, merge_prompt_overrides
 from .providers import ProviderError
 
 logger = logging.getLogger(__name__)
@@ -182,7 +182,7 @@ class DesktopPetGenerator:
         self.settings = settings
         self.db = db
         self.runner = runner
-        self.prompts = PromptStore(settings.data_dir)
+        self.prompts = PromptStore(settings.prompts_path)
         self.tasks: dict[str, asyncio.Task] = {}  # 本进程中每套素材只允许一个调度协程
 
     def preset_source(self, species: str) -> bytes:
@@ -224,11 +224,11 @@ class DesktopPetGenerator:
                 catalog = self.prompts.read()
                 saved_params = self.db.get_generation_presets(provider, species)
             snapshot = merge_prompt_overrides(
-                catalog, provider, species, saved_params, (preset for preset, _ in DESKTOP_STEPS.values()),
+                catalog, species, saved_params, (preset for preset, _ in DESKTOP_STEPS.values()),
             )
-            # 冻结该物种当前的共用模板，供各阶段以及任务恢复使用。
+            # 冻结该物种当前的生效提示词，供各阶段以及任务恢复使用。
             section = f"desktop.{species}"
-            snapshot["prompt_templates"] = {section: shared_prompt_templates(catalog)[section]}
+            snapshot["prompt_templates"] = {section: active_prompt_templates(catalog)[section]}
             job = self.db.submit_desktop_job(
                 session_id, pet["id"], job_id, request_key, pet["species"], provider, snapshot,
             )
@@ -331,7 +331,7 @@ class DesktopPetGenerator:
         snapshot = json.loads(job.get("generation_presets_json") or "{}")
         templates = snapshot.get("prompt_templates")
         if templates is None:
-            templates = load_prompt_templates(self.settings.data_dir)
+            templates = load_prompt_templates(self.settings.prompts_path)
         options = build_generation_options(target, self.settings, {"prompt_templates": templates}, snapshot.get(preset, {}))
         endpoint = self.settings.comfyui_base_url if provider == "comfyui" else self.settings.kling_base_url
         self.db.create_debug_run(

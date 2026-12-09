@@ -630,6 +630,7 @@ def build_generation_options(
     template = build_preset_prompt(PresetPromptRequest(
         **target.model_dump(include={"provider", "species", "media_type", "preset"}),
         model_name=model_name, background=background, accessory=accessory,
+        include_decoration_constraint=False,
     ), defaults)
     has_saved_prompt = "prompt" in saved
     has_saved_params = any(key not in {"prompt", "background"} for key in saved)
@@ -669,7 +670,7 @@ def build_generation_options(
         "source_prompt": source,
         "params": options,
         "label": template["preset_label"],
-        "custom_prompt": has_saved_prompt,
+        "custom_prompt": False,
         "custom_params": has_saved_params,
     }
 
@@ -677,25 +678,26 @@ def build_generation_options(
 def apply_generation_option_update(
     body: SaveGenerationOptionRequest, settings: Settings, defaults: dict, saved: dict,
 ) -> dict:
-    """用当前设置 saved 校验保存请求，只返回本次所保存类型的差异项。"""
+    """用当前设置 saved 校验保存请求；提示词直接返回生效条目，参数返回相对默认参数的差异项。"""
     builtin = build_generation_options(body, settings, defaults, {})
     current = build_generation_options(body, settings, defaults, saved)
     is_multi = body.species == "multi"
     if body.prompt is not None:
         background = saved.get("background", "blue")
         color = f"{BACKGROUNDS[background]}（{BACKGROUND_NAMES[background]}）"
-        stored_prompt = body.prompt.replace(color, "{{BACKGROUND}}") if body.preset == "idle" else body.prompt
-        builtin_prompt = (
-            builtin["source_prompt"].replace(color, "{{BACKGROUND}}")
-            if body.preset == "idle"
-            else builtin["source_prompt"]
+        prompt_for_check = (
+            body.prompt.replace(color, "{background}").replace("{{BACKGROUND}}", "{background}")
+            if body.preset == "idle" else body.prompt
         )
         if not is_multi:
             validate_active_generation_prompt(
-                body, {**current["params"], "prompt": stored_prompt}, templates=defaults.get("prompt_templates"),
+                body, {**current["params"], "prompt": prompt_for_check}, templates=defaults.get("prompt_templates"),
             )
-        if stored_prompt == builtin_prompt:
-            return {}
+        stored_prompt = (
+            format_prompt_for_provider(prompt_for_check, provider="comfyui", media_type=body.media_type)
+            if body.provider == "kling"
+            else prompt_for_check
+        )
         return {"prompt": stored_prompt, "background": background} if body.preset == "idle" else {"prompt": stored_prompt}
 
     params = body.parameters(

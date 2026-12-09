@@ -13,6 +13,7 @@ from PIL import Image, ImageDraw
 
 from app.comfyui_workflows import OUTPUT_NODE
 from app.config import Settings
+from app.prompt_templates import PROMPTS_PATH
 from app.debug_runner import DebugRunner
 from app.main import create_app
 
@@ -64,8 +65,10 @@ def test_desktop_pet_resumes_generation_and_publishes_only_complete_model_bundle
     monkeypatch.setattr(DebugRunner, "_comfy_json", comfy_json)
     monkeypatch.setattr(DebugRunner, "_comfy_download", download)
     assets_dir = Path(__file__).resolve().parents[2] / "assets"
-    settings = Settings(data_dir=tmp_path / "data", assets_dir=assets_dir, comfyui_poll_seconds=0.02,
-                        settings_password="desktop-test")
+    prompts_path = tmp_path / "prompts.json"
+    shutil.copy2(PROMPTS_PATH, prompts_path)
+    settings = Settings(data_dir=tmp_path / "data", prompts_path=prompts_path, assets_dir=assets_dir,
+                        comfyui_poll_seconds=0.02, settings_password="desktop-test")
     headers = {"X-Demo-Session": "desk-model"}
     route = "/api/desktop-pets/preset-dog"
 

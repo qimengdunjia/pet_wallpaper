@@ -60,7 +60,7 @@ from .desktop_pet import (
 from .generation_settings import SettingsAccess, SettingsLogin, default_generation_settings
 from .media import PhotoValidationError, inspect_image, inspect_video, normalize_photo
 from .prompt_templates import (
-    PromptStore, active_prompt_entry, load_prompt_templates, merge_prompt_overrides, prompt_scope, shared_prompt_templates,
+    PromptStore, active_prompt_entry, active_prompt_templates, load_prompt_templates, merge_prompt_overrides, prompt_scope,
 )
 from .providers import (
     BaseGenerationProvider,
@@ -363,7 +363,7 @@ def create_app(
     """构造独立 FastAPI 实例；支持注入自定义配置、测试供应商与调试执行器。"""
     config = settings or Settings.from_env()
     db = DemoDatabase(config.data_dir / "demo.sqlite3")
-    prompt_store = PromptStore(config.data_dir)
+    prompt_store = PromptStore(config.prompts_path)
     worker = GenerationWorker(config, db, provider)
     runner = debug_runner or DebugRunner(config, db)
     settings_access = SettingsAccess(config.data_dir, config.settings_password)
@@ -387,8 +387,6 @@ def create_app(
     async def lifespan(_app: FastAPI):
         try:
             await worker.start()
-            with prompt_store.locked():
-                db.migrate_prompt_settings(prompt_store.import_legacy)
             await runner.start()
             desktop_generator.start()
             yield
@@ -479,7 +477,7 @@ def create_app(
         require_settings_token(authorization)
         return {
             **build_debug_meta(
-                config, default_generation_settings(config.provider, templates=load_prompt_templates(config.data_dir)),
+                config, default_generation_settings(config.provider, templates=load_prompt_templates(config.prompts_path)),
             ),
             "production_providers": production_providers(),
         }
@@ -504,11 +502,13 @@ def create_app(
         scope = prompt_scope(body.provider, body.species, body.preset)
         with prompt_store.locked():
             catalog = prompt_store.read()
+            entry = active_prompt_entry(catalog, body.species, body.preset)
+            saved_bg = {"background": entry["background"]} if body.preset == "idle" and "background" in entry else {}
             saved = {
                 **db.get_generation_presets(body.provider, body.species).get(body.preset, {}),
-                **active_prompt_entry(catalog, body.species, body.preset).get(body.provider, {}),
+                **saved_bg,
             }
-        defaults = default_generation_settings(body.provider, templates=shared_prompt_templates(catalog))
+        defaults = default_generation_settings(body.provider, templates=active_prompt_templates(catalog))
         built = build_generation_options(body, config, defaults, saved, accessory=body.accessory)
         other = other_debug_provider(body.provider)
         named = build_named_generation_options(
@@ -538,14 +538,13 @@ def create_app(
                     if body.name is None:
                         entry = active_prompt_entry(catalog, body.species, body.preset)
                         saved_params = db.get_generation_presets(body.provider, body.species).get(body.preset, {})
-                        defaults = default_generation_settings(body.provider, templates=shared_prompt_templates(catalog))
+                        saved_bg = {"background": entry["background"]} if body.preset == "idle" and "background" in entry else {}
+                        defaults = default_generation_settings(body.provider, templates=active_prompt_templates(catalog))
                         updated = apply_generation_option_update(
-                            body, config, defaults, {**saved_params, **entry.get(body.provider, {})},
+                            body, config, defaults, {**saved_params, **saved_bg},
                         )
-                        if updated:
-                            entry[body.provider] = updated
-                        else:
-                            entry.pop(body.provider, None)
+                        entry.clear()
+                        entry.update(updated)
                     else:
                         other = other_debug_provider(body.provider)
                         saved_by_provider = {
@@ -559,11 +558,12 @@ def create_app(
             elif body.name is None:
                 with prompt_store.locked():
                     catalog = prompt_store.read()
-                    defaults = default_generation_settings(body.provider, templates=shared_prompt_templates(catalog))
-                    active = active_prompt_entry(catalog, body.species, body.preset).get(body.provider, {})
+                    defaults = default_generation_settings(body.provider, templates=active_prompt_templates(catalog))
+                    entry = active_prompt_entry(catalog, body.species, body.preset)
+                    saved_bg = {"background": entry["background"]} if body.preset == "idle" and "background" in entry else {}
                     db.update_generation_params(
                         body.provider, body.species, body.preset,
-                        lambda saved: apply_generation_option_update(body, config, defaults, {**saved, **active}),
+                        lambda saved: apply_generation_option_update(body, config, defaults, {**saved, **saved_bg}),
                     )
             else:
                 value = body.parameters({**body.params, "prompt": "调试参数"}, active=False)
@@ -579,12 +579,9 @@ def create_app(
 
     @app.post("/api/debug/generation-options/reset")
     def reset_debug_generation_option(body: ResetGenerationOptionRequest, authorization: str = Header(default="")):
-        """恢复提示词共用版本或当前默认参数。"""
+        """恢复当前分支的默认生成参数。"""
         require_settings_token(authorization)
-        if body.kind == "prompt":
-            with prompt_store.edit() as catalog:
-                active_prompt_entry(catalog, body.species, body.preset).pop(body.provider, None)
-        else:
+        if body.kind == "params":
             with prompt_store.locked():
                 db.update_generation_params(body.provider, body.species, body.preset, lambda saved: {})
         return get_debug_generation_options(
@@ -1037,9 +1034,9 @@ def create_app(
             with prompt_store.locked():
                 catalog = prompt_store.read()
                 saved_params = db.get_generation_presets(mode, species)
-            selected = default_generation_settings(mode, templates=shared_prompt_templates(catalog))
+            selected = default_generation_settings(mode, templates=active_prompt_templates(catalog))
             presets = merge_prompt_overrides(
-                catalog, mode, species, saved_params, ("portrait", "idle", "idle-video", "left", "center", "right"),
+                catalog, species, saved_params, ("portrait", "idle", "idle-video", "left", "center", "right"),
             )
             generation_config = {
                 "prompts": selected["prompts"][species],

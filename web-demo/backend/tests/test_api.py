@@ -28,6 +28,7 @@ from app.comfyui import ComfyUIGenerationProvider  # noqa: E402
 from app.config import Settings  # noqa: E402
 from app.db import DemoDatabase  # noqa: E402
 from app.debug_runner import DebugRunner  # noqa: E402
+from app.prompt_templates import PROMPTS_PATH  # noqa: E402
 from app.desktop_pet import DesktopPetGenerator  # noqa: E402
 from app.main import create_app  # noqa: E402
 from app.providers import BaseGenerationProvider, KlingGenerationProvider  # noqa: E402
@@ -42,9 +43,15 @@ def _make_jpeg_bytes(width: int = 640, height: int = 480, color: tuple[int, int,
 
 def _make_settings(tmp_path: Path, **overrides) -> Settings:
     data_dir = tmp_path / "data"
+    prompts_path = overrides.get("prompts_path")
+    if prompts_path is None:
+        prompts_path = tmp_path / "prompts.json"
+        prompts_path.parent.mkdir(parents=True, exist_ok=True)
+        copyfile(PROMPTS_PATH, prompts_path)
     return Settings(
         provider=overrides.get("provider", "mock"),
         data_dir=data_dir,
+        prompts_path=prompts_path,
         assets_dir=ASSETS_DIR,
         frontend_dist=tmp_path / "no-dist",
         mock_delay_seconds=overrides.get("mock_delay_seconds", 0.06),
@@ -182,7 +189,7 @@ def test_new_jobs_reload_default_prompts_without_restart(tmp_path: Path, monkeyp
 
         old_wallpaper, old_desktop = submit_jobs("prompt-before")
         initial = client.post(options_url, headers=headers, json=target).json()["source_prompt"]
-        config = settings.data_dir / "prompts.json"
+        config = settings.prompts_path
         catalog = json.loads(config.read_text(encoding="utf-8"))
         portrait = catalog["active"]["portrait"]["cat"]
         portrait["prompt"] = "配置更新正面照。" + portrait["prompt"]

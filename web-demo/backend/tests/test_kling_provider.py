@@ -7,6 +7,7 @@ import base64
 import json
 import random
 import time
+import shutil
 from dataclasses import replace
 from io import BytesIO
 from pathlib import Path
@@ -19,6 +20,7 @@ from PIL import Image
 
 from app.comfyui_workflows import image_workflow, video_workflow
 from app.config import Settings
+from app.prompt_templates import PROMPTS_PATH
 from app.decoration import (
     ACCESSORY_NAMES,
     BACKGROUNDS,
@@ -344,7 +346,9 @@ class _KlingStub:
 @pytest.fixture
 def kling_stub(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Settings, _KlingStub]:
     """创建临时 Settings 和传输桩，所有下载均走 MockTransport。"""
-    settings = Settings(provider="kling", data_dir=tmp_path / "data", kling_api_key="offline-key")
+    prompts_path = tmp_path / "prompts.json"
+    shutil.copy2(PROMPTS_PATH, prompts_path)
+    settings = Settings(provider="kling", data_dir=tmp_path / "data", prompts_path=prompts_path, kling_api_key="offline-key")
     stub = _KlingStub(settings)
     monkeypatch.setattr(
         "app.providers.httpx.AsyncClient",

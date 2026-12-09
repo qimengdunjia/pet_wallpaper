@@ -1636,10 +1636,8 @@ onBeforeUnmount(() => {
               :names="Object.keys(generationOptions?.named.prompt ?? {})"
               :active-note="activeOptionNote"
               :debug-only="isMulti"
-              :customized="Boolean(generationOptions?.custom_prompt)"
               :busy="optionsBusy"
               :save="(name) => handleSaveOption('prompt', name)"
-              :reset="() => handleResetOption('prompt')"
               @choose="selectSavedOption('prompt', $event)"
             />
             <p v-if="saveErrors.prompt" class="error-text" role="alert">{{ saveErrors.prompt }}</p>
