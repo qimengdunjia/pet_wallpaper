@@ -28,12 +28,24 @@ WALLPAPER_ACTION_DURATIONS: dict[str, int] = {
     "yarn-ball": 6,
     "cat-teaser": 5,
 }
+# 猫咪 NFC 互动动画时长按宠物动画需求规格对齐。
+CAT_WALLPAPER_ACTION_DURATIONS: dict[str, int] = {
+    "poke": 4,
+    "belly-rub": 6,
+    "lick-left-paw": 4,
+    "lick-right-paw": 4,
+    "yarn-ball": 8,
+    "cat-teaser": 5,
+}
 
 
 def default_wallpaper_video_duration(species: str, stage: str, fallback: int = 4) -> int:
-    """返回壁纸视频阶段的默认时长（秒）；猫咪待机动画默认 3 秒，灵动交互动作按动作区分时长。"""
-    if species == "cat" and stage == "idle-video":
-        return CAT_IDLE_VIDEO_DURATION
+    """返回壁纸视频阶段的默认时长（秒）；猫咪待机与 NFC 动作按各自规范区分时长。"""
+    if species == "cat":
+        if stage == "idle-video":
+            return CAT_IDLE_VIDEO_DURATION
+        if stage in CAT_WALLPAPER_ACTION_DURATIONS:
+            return CAT_WALLPAPER_ACTION_DURATIONS[stage]
     if stage in WALLPAPER_ACTION_DURATIONS:
         return WALLPAPER_ACTION_DURATIONS[stage]
     return fallback

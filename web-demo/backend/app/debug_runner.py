@@ -50,6 +50,7 @@ from .decoration import (
 )
 from .generation_settings import (
     CAT_IDLE_VIDEO_DURATION,
+    CAT_WALLPAPER_ACTION_DURATIONS,
     WALLPAPER_ACTION_DURATIONS,
     default_wallpaper_video_duration,
 )
@@ -107,7 +108,10 @@ WALLPAPER_VIDEO_SLOTS = {
 }
 WALLPAPER_FULL_BODY_VIDEO_PRESETS = {"belly-rub", "yarn-ball", "cat-teaser"}
 WALLPAPER_COMFYUI_EXTRA_PARAMS: dict[tuple[str, str], dict[str, Any]] = {
-    ("cat", "poke"): {"soundscape": "Soft, gentle, rhythmic cat purring sound."},
+    ("cat", "poke"): {"soundscape": "Soft, gentle, rhythmic cat purring sound synchronized with the squinting and relaxed breathing."},
+    ("cat", "lick-left-paw"): {"soundscape": "Soft, gentle cat paw-licking sound synchronized with the tongue motions."},
+    ("cat", "lick-right-paw"): {"soundscape": "Soft, gentle cat paw-licking sound synchronized with the tongue motions."},
+    ("cat", "yarn-ball"): {"soundscape": "Soft yarn ball landing thud, light cat paws running, and playful pouncing sound."},
     ("dog", "poke"): {"soundscape": "Soft, gentle, contented breathing and quiet cozy rumble."},
     ("multi", "poke"): {"soundscape": "Soft, gentle, rhythmic purring and relaxed cozy breathing."},
 }
@@ -594,6 +598,7 @@ def build_preset_prompt(
         has_custom_duration = (
             (req.species == "cat" and req.preset == "idle-video")
             or req.preset in WALLPAPER_ACTION_DURATIONS
+            or (req.species == "cat" and req.preset in CAT_WALLPAPER_ACTION_DURATIONS)
         )
         recommended = {"duration": default_duration} if has_custom_duration else {}
     return {

@@ -40,5 +40,14 @@ if frontend_needs_build; then
   fi
 fi
 
+# 仅在 Demo 进程中规范代理协议，兼容终端导出的 socks:// 地址。
+proxy_env=()
+for proxy_name in http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY; do
+  proxy_url="${!proxy_name-}"
+  if [[ "$proxy_url" == socks://* ]]; then
+    proxy_env+=("$proxy_name=socks5://${proxy_url#socks://}")
+  fi
+done
+
 cd "$PROJECT_ROOT/web-demo/backend"
-exec env PYTHONPATH= "$PROJECT_ROOT/.venv/bin/python3" -m uvicorn app.main:app --host 127.0.0.1 --port "${DEMO_PORT:-8080}" --workers 1
+exec env "${proxy_env[@]}" PYTHONPATH= "$PROJECT_ROOT/.venv/bin/python3" -m uvicorn app.main:app --host 127.0.0.1 --port "${DEMO_PORT:-8080}" --workers 1

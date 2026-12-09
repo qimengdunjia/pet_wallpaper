@@ -1299,3 +1299,59 @@ def test_cat_wallpaper_idle_video_defaults_to_3_seconds(tmp_path):
     meta = build_debug_meta(settings, defaults)
     assert meta["comfyui"]["video_defaults"]["duration_seconds"] == 3.0
     assert meta["kling"]["video_defaults"]["duration"] == 3
+
+
+@pytest.mark.parametrize(
+    ("preset", "expected_duration", "expect_soundscape"),
+    [
+        ("poke", 4, True),
+        ("belly-rub", 6, False),
+        ("lick-left-paw", 4, True),
+        ("lick-right-paw", 4, True),
+        ("yarn-ball", 8, True),
+        ("cat-teaser", 5, False),
+    ],
+)
+def test_cat_nfc_wallpaper_presets_match_spec_duration_soundscape_and_models(
+    preset: str, expected_duration: int, expect_soundscape: bool,
+):
+    """验证猫咪 NFC 互动壁纸 6 个槽位的默认时长、ComfyUI 声场提示与可灵格式转换符合需求规范。"""
+    defaults = default_generation_settings("comfyui")
+    comfy = build_preset_prompt(
+        PresetPromptRequest(provider="comfyui", media_type="video", preset=preset, species="cat"),
+        defaults,
+    )
+    assert comfy["recommended_params"]["duration_seconds"] == float(expected_duration)
+    assert ("soundscape" in comfy["recommended_params"]) is expect_soundscape
+    assert f"总时长 {expected_duration} 秒" in comfy["prompt"]
+
+    if preset == "poke":
+        assert "手指" not in comfy["source_prompt"] and "轻点" not in comfy["source_prompt"]
+    elif preset == "belly-rub":
+        assert "先向一侧侧转" in comfy["source_prompt"]
+        assert "露出" in comfy["source_prompt"] and "四仰八叉" in comfy["source_prompt"]
+    elif preset == "lick-left-paw":
+        assert "自身左前爪" in comfy["source_prompt"] and "2 至 3 次" in comfy["source_prompt"]
+    elif preset == "lick-right-paw":
+        assert "自身右前爪" in comfy["source_prompt"] and "2 至 3 次" in comfy["source_prompt"]
+    elif preset == "yarn-ball":
+        assert "前景" in comfy["source_prompt"] and "抛物线" in comfy["source_prompt"]
+        assert "扑球动作" in comfy["source_prompt"]
+    elif preset == "cat-teaser":
+        assert "目光" in comfy["source_prompt"] and "先跟随" in comfy["source_prompt"]
+        assert "交替" in comfy["source_prompt"] and "完全退出" in comfy["source_prompt"]
+
+    for model in ("kling-3.0", "kling-4.0"):
+        kling = build_preset_prompt(
+            PresetPromptRequest(
+                provider="kling", media_type="video", preset=preset, species="cat",
+                model_name=model, last_frame_mode="same",
+            ),
+            defaults,
+        )
+        assert kling["recommended_params"] == {"duration": expected_duration}
+        final_text = KlingVideoParams(
+            prompt=kling["source_prompt"], model=model, last_frame_mode="same", auto_format_prompt=True,
+        ).final_prompt()
+        assert final_text
+
