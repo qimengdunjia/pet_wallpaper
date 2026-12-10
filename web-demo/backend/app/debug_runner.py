@@ -43,6 +43,7 @@ from .decoration import (
     BACKGROUND_NAMES,
     BACKGROUNDS,
     PORTRAIT_IMAGE_SIZE,
+    adapt_dog_zone_prompt,
     portrait_prompt,
     render_saved_idle_prompt,
     styled_idle_prompt,
@@ -1374,6 +1375,18 @@ class DebugRunner:
                 if secondary_ref is None:
                     raise ValueError("已取消「首尾共用同一参考图」，请上传或选择尾帧参考图")
                 last_ref = secondary_ref
+            dog_slot = {
+                "左侧交互 · 狗狗": "left",
+                "中央交互 · 狗狗": "center",
+                "右侧交互 · 狗狗": "right",
+            }.get(run.get("preset_label", ""))
+            if dog_slot:
+                adapted = adapt_dog_zone_prompt(
+                    params.prompt, dog_slot, primary_path, species="dog",
+                    prompts_path=self.settings.prompts_path,
+                )
+                if adapted != params.prompt:
+                    params = params.model_copy(update={"prompt": adapted})
             graph = params.build_workflow(primary_ref, prefix, last_frame_reference=last_ref)
 
         task_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"pet-wallpaper-debug/{run_id}"))

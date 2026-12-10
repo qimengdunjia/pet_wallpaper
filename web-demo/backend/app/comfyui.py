@@ -16,7 +16,14 @@ from PIL import Image
 
 from .comfyui_workflows import ComfyUIImageParams, ComfyUIVideoParams, OUTPUT_NODE, image_workflow, video_workflow
 from .config import Settings
-from .decoration import PORTRAIT_IMAGE_SIZE, portrait_prompt, render_saved_idle_prompt, styled_idle_prompt, styled_video_prompt
+from .decoration import (
+    PORTRAIT_IMAGE_SIZE,
+    adapt_dog_zone_prompt,
+    portrait_prompt,
+    render_saved_idle_prompt,
+    styled_idle_prompt,
+    styled_video_prompt,
+)
 from .generation_settings import default_generation_settings, default_wallpaper_video_duration
 from .prompt_templates import load_prompt_templates
 from .providers import BaseGenerationProvider, PersistRemoteFn, ProgressFn, ProviderError
@@ -273,6 +280,11 @@ class ComfyUIGenerationProvider(BaseGenerationProvider):
                 saved = presets.get(stage, {})
                 has_saved_prompt = "prompt" in saved
                 prompt = saved.get("prompt", prompts[prompt_key])
+                if not is_image and not has_saved_prompt:
+                    prompt = adapt_dog_zone_prompt(
+                        prompt, prompt_key, idle, species=pet["species"],
+                        templates=templates, prompts_path=self.settings.prompts_path,
+                    )
                 if has_saved_prompt and stage == "idle":
                     choices = decoration or {"background": saved.get("background", "blue"), "accessory": "none"}
                     prompt = render_saved_idle_prompt(prompt, **choices, apply_decoration=bool(decoration), templates=templates)

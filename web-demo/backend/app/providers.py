@@ -22,6 +22,7 @@ from .config import Settings
 from .decoration import (
     PORTRAIT_IMAGE_SIZE,
     Decoration,
+    adapt_dog_zone_prompt,
     compose_decoration,
     portrait_prompt,
     render_saved_idle_prompt,
@@ -847,6 +848,11 @@ class KlingGenerationProvider(BaseGenerationProvider):
                 if not provider_id:
                     saved = presets.get(stage, {})
                     prompt = saved.get("prompt", prompts[prompt_key])
+                    if "prompt" not in saved:
+                        prompt = adapt_dog_zone_prompt(
+                            prompt, prompt_key, idle_path, species=species,
+                            templates=templates, prompts_path=self.settings.prompts_path,
+                        )
                     if decoration:
                         prompt = styled_video_prompt(prompt, templates=templates)
                     stage_duration = (
