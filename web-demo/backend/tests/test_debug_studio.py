@@ -101,11 +101,12 @@ def test_debug_endpoints_require_settings_token_and_return_generation_options(tm
         assert client.put("/api/debug/generation-preset", headers=headers, json=idle).status_code in (404, 405)
         assert client.post("/api/debug/preset-prompt", headers=headers, json=idle).status_code in (404, 405)
         idle_data = client.post(route, headers=headers, json=idle).json()
-        assert "轻露一小截小舌尖" in idle_data["prompt"] and "<Picture 1>" in idle_data["prompt"]
+        assert "斜向纵深侧卧" in idle_data["prompt"] and "嘴巴柔和自然闭合" in idle_data["prompt"] and "<Picture 1>" in idle_data["prompt"]
         assert "#A3CEF7" in idle_data["prompt"]
         assert idle_data["params"]["width"] == 2560
         assert idle_data["params"]["height"] == 1440
-        assert idle_data["named"] == {"prompt": {}, "params": {}}
+        assert "正面上半身双爪搭在黑框上" in idle_data["named"]["prompt"]
+        assert idle_data["named"]["params"] == {}
         saved_prompt = client.put(route, headers=headers, json={**idle, "prompt": "预先保存 ComfyUI 壁纸提示词"})
         assert saved_prompt.status_code == 200
         assert saved_prompt.json()["prompt"] == "预先保存 ComfyUI 壁纸提示词"

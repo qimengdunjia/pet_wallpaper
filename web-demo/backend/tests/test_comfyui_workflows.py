@@ -42,20 +42,21 @@ def test_styled_idle_prompt_handles_all_backgrounds_and_accessory_states():
     for key, color in BACKGROUNDS.items():
         name = BACKGROUND_NAMES[key]
         cat_without = styled_idle_prompt("", {"background": key, "accessory": "none"}, "cat")
-        assert cat_without.startswith("<Picture 1> 为宠物参考图。生成一张横向 16:9 的完整画面，严格遵循以下分工：")
+        assert cat_without.startswith("<Picture 1> 为宠物参考图。原封不动保留 <Picture 1> 中这只猫咪的头顶轮廓、脸型胖瘦、双耳大小形状角度与毛色细节、眼距神态、毛发长短质感与画面风格 100% 不变，")
         assert f"{color}（{name}）" in cat_without
         assert "<Picture 2>" not in cat_without
-        assert "动物不佩戴任何装饰物" in cat_without
-        assert "耳朵形态与毛色花纹" in cat_without
+        assert "无饰品" in cat_without
+        assert "斜向纵深侧卧" in cat_without
         assert "嘴巴自然闭合" in cat_without
         assert "舌尖" not in cat_without
 
         dog_without = styled_idle_prompt("", {"background": key, "accessory": "none"}, "dog")
-        assert dog_without.startswith("<Picture 1> 为宠物参考图。生成一张横向 16:9 的完整画面，严格遵循以下分工：")
+        assert dog_without.startswith("<Picture 1> 为宠物参考图。原封不动保留 <Picture 1> 中这只狗狗的头顶轮廓、脸型、双耳形状角度与毛色细节、眼距神态、毛发质感与画面风格 100% 不变，")
         assert f"{color}（{name}）" in dog_without
         assert "<Picture 2>" not in dog_without
-        assert "耳朵形态与毛色细节" in dog_without
-        assert "正中轻露一小截小舌尖" in dog_without
+        assert "无饰品" in dog_without
+        assert "斜向纵深侧卧" in dog_without
+        assert "嘴巴柔和自然闭合" in dog_without
 
         for acc_key, acc_name in ACCESSORY_NAMES.items():
             if acc_key == "none":
@@ -63,13 +64,14 @@ def test_styled_idle_prompt_handles_all_backgrounds_and_accessory_states():
             dog_with = styled_idle_prompt("", {"background": key, "accessory": acc_key}, "dog")
             assert dog_with.startswith(f"<Picture 1> 为宠物参考图，<Picture 2> 为{acc_name}装饰参考图。")
             assert f"{color}（{name}）" in dog_with
-            assert f"装饰物佩戴（仅提取 <Picture 2> 中的{acc_name}）：" in dog_with
-            assert dog_with.index("构图与姿态：") < dog_with.index("装饰物佩戴")
-            assert "正中轻露一小截小舌尖" in dog_with
+            assert f"仅提取 <Picture 2> 中的{acc_name}" in dog_with
+            assert dog_with.index("斜向纵深侧卧") < dog_with.index(f"仅提取 <Picture 2> 中的{acc_name}")
+            assert "嘴巴柔和自然闭合" in dog_with
 
             cat_with = styled_idle_prompt("", {"background": key, "accessory": acc_key}, "cat")
             assert cat_with.startswith(f"<Picture 1> 为宠物参考图，<Picture 2> 为{acc_name}装饰参考图。")
-            assert "耳朵形态与毛色花纹" in cat_with
+            assert f"仅提取 <Picture 2> 中的{acc_name}" in cat_with
+            assert cat_with.index("斜向纵深侧卧") < cat_with.index(f"仅提取 <Picture 2> 中的{acc_name}")
             assert "嘴巴自然闭合" in cat_with
             assert "舌尖" not in cat_with
 
